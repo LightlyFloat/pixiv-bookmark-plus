@@ -2,7 +2,7 @@
 // @name         Pixiv Bookmark Plus
 // @name:zh-CN   Pixiv 收藏夹助手 Plus
 // @namespace    https://github.com/LightlyFloat/pixiv-bookmark-plus
-// @version      0.1.0
+// @version      1.0.0
 // @description  Organize Pixiv bookmarks with tag matching, aliases, search and backups.
 // @description:zh-CN  根据作品标签和同义词整理 Pixiv 收藏，支持搜索、批量管理标签和备份。
 // @author       LightlyFloat, philimao (Ziqing19)
@@ -24,10 +24,10 @@
 
 // ==/UserScript==
 
-const version = "0.1.0";
+const version = "1.0.0";
 const latest = `Pixiv Bookmark Plus ${version}
-基于原版 5.18 独立维护。此版本尚未在 Pixiv 实测。
-Based on version 5.18. This build has not been tested on Pixiv.`;
+修复收藏筛选和搜索建议中 +、&、# 等字符导致的查询错误。
+Fixed bookmark filters and search suggestions for tags containing +, & or #.`;
 
 let uid,
   token,
@@ -259,7 +259,7 @@ const bookmarkBatchSize = 100;
 async function fetchBookmarks(uid, tagToQuery, offset, publicationType) {
   const bookmarksRaw = await fetch(
     `/ajax/user/${uid}` +
-      `/illusts/bookmarks?tag=${tagToQuery}` +
+      `/illusts/bookmarks?tag=${encodeURIComponent(tagToQuery)}` +
       `&offset=${offset}&limit=${bookmarkBatchSize}&rest=${publicationType}`,
   );
   if (!turboMode) await delay(500);
@@ -3433,7 +3433,7 @@ async function updateSuggestion(
     }
     if (!candidates.length) {
       const resRaw = await fetch(
-        `/rpc/cps.php?keyword=${encodeURI(keyword)}&lang=${lang}`,
+        `/rpc/cps.php?keyword=${encodeURIComponent(keyword)}&lang=${lang}`,
       );
       const res = await resRaw.json();
       candidates = res["candidates"].filter((i) => i["tag_name"] !== keyword);

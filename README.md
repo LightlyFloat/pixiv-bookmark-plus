@@ -6,7 +6,7 @@ Pixiv 收藏夹助手 Plus 是一款 Tampermonkey 用户脚本。它将作品标
 
 ## 安装与更新
 
-`0.1.0` 是独立版本的起点。此版本已通过 JavaScript 语法检查，尚未在 Pixiv 页面实测。
+`1.0.0` 是首个正式版本，修复了收藏筛选和搜索建议中的特殊字符处理问题。查询 `C++`、`A&B` 和 `#AI` 等标签时，脚本会完整发送标签和其他查询参数。此版本尚未在 Pixiv 页面实测。
 
 1. 在浏览器中启用 Tampermonkey。如果已安装原版，请先停用原版，避免两个脚本同时操作同一页面。
 2. 打开[安装脚本](https://raw.githubusercontent.com/LightlyFloat/pixiv-bookmark-plus/main/pixiv-bookmark-plus.user.js)，在 Tampermonkey 中确认安装。后续更新由脚本管理器从本仓库检查和下载。

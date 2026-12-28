@@ -1,2 +1,21 @@
-# pixiv-bookmark-plus
-Pixiv Bookmark Plus · 用于 Pixiv 收藏标签整理、搜索和备份的 Tampermonkey 脚本。
+# Pixiv Bookmark Plus
+
+Pixiv 收藏夹助手 Plus 是一款 Tampermonkey 用户脚本。它将作品标签与已有收藏标签匹配，支持同义词归类、收藏搜索、批量整理和 JSON 备份。
+
+本项目由 LightlyFloat 独立维护，基于 Ziqing19 的 [Label Pixiv Bookmarks 5.18](https://github.com/Ziqing19/LabelPixivBookmarks/tree/2398cb377ad012b47ab4ecdcdb24bc47e9aa06d4)，遵循 [MIT 许可](LICENSE)。
+
+## 安装与更新
+
+`0.1.0` 是独立版本的起点。此版本已通过 JavaScript 语法检查，尚未在 Pixiv 页面实测。
+
+1. 在浏览器中启用 Tampermonkey。如果已安装原版，请先停用原版，避免两个脚本同时操作同一页面。
+2. 打开[安装脚本](https://raw.githubusercontent.com/LightlyFloat/pixiv-bookmark-plus/main/pixiv-bookmark-plus.user.js)，在 Tampermonkey 中确认安装。后续更新由脚本管理器从本仓库检查和下载。
+3. 登录 Pixiv，打开自己的插画收藏页并刷新。页面出现“添加标签”和“搜索图片”按钮，表示脚本已加载。
+
+## 整理收藏
+
+在“添加标签”中选择待处理的收藏范围和公开类型。已有收藏标签时，脚本会匹配作品标签。需要统一不同写法时，在同义词词典中为目标标签添加别名。点击“开始”后，脚本会写入收藏标签。
+
+在“搜索图片”中输入标签或标题，可以查找收藏作品。批量修改前，可在 Tampermonkey 脚本菜单中启用“其他功能”，通过“备份收藏夹”导出 JSON 文件。
+
+请在 [GitHub Issues](https://github.com/LightlyFloat/pixiv-bookmark-plus/issues) 提交问题，并注明脚本版本、浏览器和复现步骤。

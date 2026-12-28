@@ -2,7 +2,7 @@
 // @name         Pixiv Bookmark Plus
 // @name:zh-CN   Pixiv 收藏夹助手 Plus
 // @namespace    https://github.com/LightlyFloat/pixiv-bookmark-plus
-// @version      1.0.1
+// @version      1.0.2
 // @description  Organize Pixiv bookmarks with tag matching, aliases, search and backups.
 // @description:zh-CN  根据作品标签和同义词整理 Pixiv 收藏，支持搜索、批量管理标签和备份。
 // @author       LightlyFloat, philimao (Ziqing19)
@@ -25,10 +25,10 @@
 
 // ==/UserScript==
 
-const version = "1.0.1";
+const version = "1.0.2";
 const latest = `Pixiv Bookmark Plus ${version}
-恢复个人收藏页入口，修复标签写入失败提示、搜索条件及随机图片缓存。
-Restored bookmark controls and fixed write errors, search filters and shuffle caching.`;
+修复切换到匿名收藏或登录信息延迟加载时，插画收藏页入口消失的问题。
+Restore controls on private artwork bookmarks and when account data loads late.`;
 
 let uid,
   token,
@@ -2736,7 +2736,9 @@ function bookmarkPage() {
   const match = location.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]+)?\/)?users\/(\d+)\/bookmarks\/artworks(?:\/([^/]+))?\/?$/i);
   if (!match) return null;
   const client = unsafeWindow_.dataLayer?.find(item => item?.user_id);
-  if (!client || String(client.user_id) !== match[1]) return null;
+  // 登录信息可能晚于导航栏到达。仅这种情况需要等待数据。
+  if (!client) return undefined;
+  if (String(client.user_id) !== match[1]) return null;
   let tag;
   try {
     tag = decodeURIComponent(match[2] || "");
@@ -2764,9 +2766,11 @@ function updateWorkInfo() {
 function profileNavigation(userId) {
   const path = "/users/" + userId;
   return [...document.querySelectorAll("nav")].find(nav => {
+    if (nav.closest('[hidden], [aria-hidden="true"]')) return false;
     const paths = [...nav.querySelectorAll("a[href]")].map(link => link.pathname);
-    return !nav.closest('[hidden], [aria-hidden="true"]') && paths.some(p => p.endsWith(path)) &&
-      paths.some(p => p.endsWith(path + "/bookmarks/artworks") || p.includes(path + "/bookmarks/artworks/"));
+    // 匿名插画页的导航链接可能指向小说。当前作品类型由 bookmarkPage 核对。
+    return paths.some(p => p.endsWith(path)) &&
+      paths.some(p => p.includes(path + "/bookmarks/"));
   });
 }
 
@@ -2891,6 +2895,18 @@ function runAction(handler) {
 let activeAction = false;
 function watchBookmarks() {
   let bar, loading, previousUrl, works, scheduled;
+  let identityTimer;
+  let identityAttempts = 0;
+
+  function waitForIdentity() {
+    if (identityTimer || identityAttempts >= 40) return;
+    identityTimer = setTimeout(() => {
+      identityTimer = undefined;
+      identityAttempts++;
+      schedule();
+    }, 250);
+  }
+
   function loadInterface() {
     const button = document.createElement("button");
     button.id = "pbp_retry";
@@ -2926,6 +2942,13 @@ function watchBookmarks() {
   function sync() {
     scheduled = false;
     const page = bookmarkPage();
+    if (page === undefined) {
+      waitForIdentity();
+    } else {
+      clearTimeout(identityTimer);
+      identityTimer = undefined;
+      identityAttempts = 0;
+    }
     if (!page && !bar && !loading) return;
     if (previousUrl !== location.href) {
       previousUrl = location.href;
@@ -2991,7 +3014,11 @@ function watchBookmarks() {
     scheduled = true;
     setTimeout(sync, 30);
   }
-  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+  new MutationObserver(schedule).observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributeFilter: ["href"],
+  });
   window.addEventListener("popstate", schedule);
   document.addEventListener("change", schedule);
   sync();

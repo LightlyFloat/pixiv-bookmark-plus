@@ -2,7 +2,7 @@
 // @name         Pixiv Bookmark Plus
 // @name:zh-CN   Pixiv 收藏夹助手 Plus
 // @namespace    https://github.com/LightlyFloat/pixiv-bookmark-plus
-// @version      1.0.0
+// @version      1.0.1
 // @description  Organize Pixiv bookmarks with tag matching, aliases, search and backups.
 // @description:zh-CN  根据作品标签和同义词整理 Pixiv 收藏，支持搜索、批量管理标签和备份。
 // @author       LightlyFloat, philimao (Ziqing19)
@@ -10,7 +10,8 @@
 // @supportURL   https://github.com/LightlyFloat/pixiv-bookmark-plus/issues
 // @updateURL    https://raw.githubusercontent.com/LightlyFloat/pixiv-bookmark-plus/main/pixiv-bookmark-plus.user.js
 // @downloadURL  https://raw.githubusercontent.com/LightlyFloat/pixiv-bookmark-plus/main/pixiv-bookmark-plus.user.js
-// @match        https://www.pixiv.net/*users/*
+// @match        https://www.pixiv.net/*
+// @noframes
 // @icon         https://www.google.com/s2/favicons?domain=pixiv.net
 // @resource     bootstrapCSS https://cdn.jsdelivr.net/npm/bootstrap@5.2.0-beta1/dist/css/bootstrap.min.css
 // @resource     bootstrapJS https://cdn.jsdelivr.net/npm/bootstrap@5.2.0-beta1/dist/js/bootstrap.bundle.min.js
@@ -24,10 +25,10 @@
 
 // ==/UserScript==
 
-const version = "1.0.0";
+const version = "1.0.1";
 const latest = `Pixiv Bookmark Plus ${version}
-修复收藏筛选和搜索建议中 +、&、# 等字符导致的查询错误。
-Fixed bookmark filters and search suggestions for tags containing +, & or #.`;
+恢复个人收藏页入口，修复标签写入失败提示、搜索条件及随机图片缓存。
+Restored bookmark controls and fixed write errors, search filters and shuffle caching.`;
 
 let uid,
   token,
@@ -35,14 +36,11 @@ let uid,
   userTags,
   userTagDict,
   synonymDict,
-  pageInfo,
   theme,
   showWorkTags,
   generator,
-  // workType,
   feature,
   turboMode,
-  cachedBookmarks = {},
   DEBUG;
 // noinspection TypeScriptUMDGlobal,JSUnresolvedVariable
 let unsafeWindow_ = unsafeWindow,
@@ -52,20 +50,8 @@ let unsafeWindow_ = unsafeWindow,
   GM_getResourceURL_ = GM_getResourceURL,
   GM_registerMenuCommand_ = GM_registerMenuCommand;
 
-// selectors
-const BANNER = ".sc-8bf48ebe-0";
-const THEME_CONTAINER = "html";
-const WORK_SECTION = "section.sc-3d8ed48f-0"; // 作品section，从works->pagination
-const WORK_CONTAINER = "ul.sc-7d21cb21-1.jELUak"; // 仅包含作品
-const PAGE_BODY = ".sc-2b45994f-0.cUskQy"; // 自主页、收藏起下方
-const EDIT_BUTTON_CONTAINER = ".sc-9d335d39-6.cfUrtF"; // 管理收藏按钮父容器，包含左侧作品文字
-const REMOVE_BOOKMARK_CONTAINER = ".sc-231887f1-4.kvBpUA";
-const WORK_NUM = ".sc-b5e6ab10-0.hfQbJx";
-const ADD_TAGS_MODAL_ENTRY = ".bbTNLI"; // 原生添加标签窗口中标签按钮
-const ALL_TAGS_BUTTON = ".jkGZFM"; // 标签切换窗口触发按钮
-const ALL_TAGS_CONTAINER = ".hpRxDJ"; // 标签按钮容器
-const ALL_TAGS_MODAL = ".ggMyQW"; // 原生标签切换窗口
-const ALL_TAGS_MODAL_CONTAINER = ".gOPhqx"; // 原生标签切换窗口中标签按钮容器
+const WORK_CARD = 'section li a[href^="/artworks/"]';
+const EDIT_CHECKBOX = 'section li input[type="checkbox"]';
 
 function getCharacterName(tag) {
   return tag.split("(")[0];
@@ -106,6 +92,7 @@ function isEqualObject(obj1, obj2) {
   if (typeof obj1 !== "object") return obj1 === obj2;
   return (
     typeof obj1 === typeof obj2 &&
+    Object.keys(obj1).length === Object.keys(obj2).length &&
     Object.keys(obj1).every((key, i) => key === Object.keys(obj2)[i]) &&
     Object.values(obj1).every((value, i) =>
       isEqualObject(value, Object.values(obj2)[i]),
@@ -128,8 +115,9 @@ function getValue(name, defaultValue) {
 }
 
 function setValue(name, value) {
-  if (name === "synonymDict" && (!value || !Object.keys(value).length)) return;
+  if (name === "synonymDict" && !value) return;
   GM_setValue_(name, value);
+  if (name === "synonymDict" && !Object.keys(value).length) return;
   // backup
   let valueArray = JSON.parse(window.localStorage.getItem(name));
   if (!valueArray) valueArray = [];
@@ -227,7 +215,7 @@ function sortByParody(array) {
   return withoutParody.concat(withParody);
 }
 
-function loadResources() {
+async function loadResources() {
   function cssElement(url) {
     const link = document.createElement("link");
     link.id = "bootstrapCSS";
@@ -243,9 +231,21 @@ function loadResources() {
     return script;
   }
 
-  document.head.appendChild(cssElement(GM_getResourceURL_("bootstrapCSS")));
-  document.head.appendChild(jsElement(GM_getResourceURL_("bootstrapJS")));
+  if (!document.getElementById("bootstrapCSS"))
+    document.head.appendChild(cssElement(GM_getResourceURL_("bootstrapCSS")));
+  if (!unsafeWindow_.bootstrap?.Modal) {
+    const script = jsElement(GM_getResourceURL_("bootstrapJS"));
+    await new Promise((resolve, reject) => {
+      script.onload = resolve;
+      script.onerror = () => {
+        script.remove();
+        reject(new Error("无法加载 Bootstrap。"));
+      };
+      document.head.appendChild(script);
+    });
+  }
 
+  if (document.getElementById("LB_overwrite")) return;
   // overwrite bootstrap global box-sizing style
   const style = document.createElement("style");
   style.id = "LB_overwrite";
@@ -263,264 +263,121 @@ async function fetchBookmarks(uid, tagToQuery, offset, publicationType) {
       `&offset=${offset}&limit=${bookmarkBatchSize}&rest=${publicationType}`,
   );
   if (!turboMode) await delay(500);
-  const bookmarksRes = await bookmarksRaw.json();
-  if (!bookmarksRaw.ok || bookmarksRes.error === true) {
-    return alert(
-      `获取用户收藏夹列表失败\nFail to fetch user bookmarks\n` +
-        decodeURI(bookmarksRes.message),
-    );
-  } else return bookmarksRes.body;
+  if (!bookmarksRaw.ok) throw new Error(`获取收藏失败 HTTP ${bookmarksRaw.status}`);
+  const { error, message, body } = await bookmarksRaw.json();
+  if (error || !Array.isArray(body?.works) || !Number.isInteger(body.total))
+    throw new Error(message || "收藏列表数据不完整。");
+  if (!body.works.length && offset < body.total)
+    throw new Error("收藏列表提前结束，请刷新后重试。");
+  return body;
 }
 
-async function fetchAllBookmarksByTag(
-  tag,
-  publicationType,
-  progressBar,
-  max = 100,
-) {
-  let total = 65535,
-    offset = 0,
-    totalWorks = [];
-  try {
-    while (offset < total && window.runFlag) {
-      if (turboMode) {
-        const fetchPromises = [];
-        const bookmarksBatch = [];
-        const batchSize = 10;
-        for (let i = 0; i < batchSize && offset < total; i++) {
-          bookmarksBatch.push(
-            fetchBookmarks(uid, tag, offset, publicationType),
-          );
-          offset += max;
-        }
-        const batchResults = await Promise.all(bookmarksBatch);
-        for (const bookmarks of batchResults) {
-          total = bookmarks.total;
-          for (const work of bookmarks["works"]) {
-            const fetchedWork = {
-              ...work,
-              associatedTags:
-                bookmarks["bookmarkTags"][work["bookmarkData"]["id"]] || [],
-            };
-            totalWorks.push(fetchedWork);
-            fetchPromises.push(fetchedWork);
-          }
-        }
-        await Promise.all(fetchPromises);
-        await delay(500);
-      } else {
-        const bookmarks = await fetchBookmarks(
-          uid,
-          tag,
-          offset,
-          publicationType,
-        );
-        total = bookmarks.total;
-        const works = bookmarks["works"];
-        works.forEach(
-          (w) =>
-            (w.associatedTags =
-              bookmarks["bookmarkTags"][w["bookmarkData"]["id"]] || []),
-        );
-        totalWorks.push(...works);
-        offset = totalWorks.length;
-      }
-      if (progressBar) {
-        progressBar.innerText = totalWorks.length + "/" + total;
-        const ratio = ((totalWorks.length / total) * max).toFixed(2);
-        progressBar.style.width = ratio + "%";
+async function fetchAllBookmarksByTag(tag, publicationType, progressBar, max = 100) {
+  const works = [];
+  const seen = new Set();
+  let total;
+  do {
+    if (!window.runFlag) throw new Error("已停止读取收藏。");
+    const requests = [];
+    const limit = turboMode && total !== undefined ? 10 : 1;
+    for (let i = 0; i < limit; i++) {
+      const offset = works.length + i * bookmarkBatchSize;
+      if (offset >= total) break;
+      requests.push(fetchBookmarks(uid, tag, offset, publicationType));
+    }
+    for (const page of await Promise.all(requests)) {
+      if (!window.runFlag) throw new Error("已停止读取收藏。");
+      if (total !== undefined && page.total !== total)
+        throw new Error("收藏数量发生了变化，请重新读取。");
+      total = page.total;
+      for (const work of page.works) {
+        const id = work.bookmarkData.id;
+        if (!id || seen.has(id)) throw new Error("收藏编号缺失或重复，请重新读取。");
+        seen.add(id);
+        works.push({ ...work, associatedTags: page.bookmarkTags[id] || [] });
       }
     }
-  } catch (err) {
-    window.alert(
-      `获取收藏夹时发生错误，请截图到GitHub反馈\nAn error was caught during fetching bookmarks. You might report it on GitHub\n${err.name}: ${err.message}\n${err.stack}`,
-    );
-    console.log(err);
-  } finally {
     if (progressBar) {
-      progressBar.innerText = total + "/" + total;
-      progressBar.style.width = "100%";
+      progressBar.innerText = works.length + "/" + total;
+      progressBar.style.width = (total ? works.length / total : 1) * max + "%";
     }
-  }
-  return totalWorks;
+    if (turboMode && works.length < total) await delay(500);
+  } while (works.length < total);
+  return works;
 }
 
 async function addBookmark(illust_id, restrict, tags) {
-  const resRaw = await fetch("/ajax/illusts/bookmarks/add", {
+  await writeBookmarks("add", { illust_id, restrict, comment: "", tags });
+  await delay(500);
+}
+
+async function writeBookmarks(action, data) {
+  if (!token) throw new Error("缺少操作令牌 token，请刷新收藏页后重试。");
+  const response = await fetch("/ajax/illusts/bookmarks/" + action, {
+    method: "POST",
     headers: {
       accept: "application/json",
       "content-type": "application/json; charset=utf-8",
       "x-csrf-token": token,
     },
-    body: JSON.stringify({
-      illust_id,
-      restrict,
-      comment: "",
-      tags,
-    }),
-    method: "POST",
+    body: JSON.stringify(data),
   });
-  await delay(500);
-  return resRaw;
+  const result = await response.json();
+  if (!response.ok || result.error !== false)
+    throw new Error(`收藏修改失败 (HTTP ${response.status}) ${result.message || ""}`);
+}
+
+async function writeBatches(bookmarkIds, progressBar, write) {
+  if (!bookmarkIds?.length || bookmarkIds.some(id => !id))
+    throw new TypeError("缺少收藏编号。");
+  let completed = 0;
+  for (const ids of chunkArray(bookmarkIds, bookmarkBatchSize)) {
+    if (!window.runFlag) break;
+    await write(ids);
+    completed += ids.length;
+    if (progressBar && window.runFlag) {
+      progressBar.innerText = completed + "/" + bookmarkIds.length;
+      progressBar.style.width = (completed / bookmarkIds.length * 100).toFixed(2) + "%";
+    }
+    await delay(500);
+  }
 }
 
 async function removeBookmark(bookmarkIds, progressBar) {
-  async function run(ids) {
-    await fetch("/ajax/illusts/bookmarks/remove", {
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json; charset=utf-8",
-        "x-csrf-token": token,
-      },
-      body: JSON.stringify({ bookmarkIds: ids }),
-      method: "POST",
-    });
-    await delay(500);
-  }
-  const num = Math.ceil(bookmarkIds.length / bookmarkBatchSize);
-  for (let i of [...Array(num).keys()]) {
-    if (!window.runFlag) break;
-    const ids = bookmarkIds.filter(
-      (_, j) => j >= i * bookmarkBatchSize && j < (i + 1) * bookmarkBatchSize,
-    );
-    await run(ids);
-    if (progressBar) {
-      const offset = i * bookmarkBatchSize;
-      progressBar.innerText = offset + "/" + bookmarkIds.length;
-      const ratio = ((offset / bookmarkIds.length) * 100).toFixed(2);
-      progressBar.style.width = ratio + "%";
-    }
-  }
-  if (progressBar) {
-    progressBar.innerText = bookmarkIds.length + "/" + bookmarkIds.length;
-    progressBar.style.width = "100%";
-  }
+  await writeBatches(bookmarkIds, progressBar, ids =>
+    writeBookmarks("remove", { bookmarkIds: ids }),
+  );
 }
 
-async function updateBookmarkTags(
-  bookmarkIds,
-  addTags,
-  removeTags,
-  progressBar,
-) {
-  if (!bookmarkIds?.length)
-    throw new TypeError("BookmarkIds is undefined or empty array");
+async function updateBookmarkTags(bookmarkIds, addTags, removeTags, progressBar) {
   if (!Array.isArray(addTags) && !Array.isArray(removeTags))
-    throw new TypeError("Either addTags or removeTags should be valid array");
-
-  async function fetchRequest(url, data) {
-    return await fetch(url, {
-      method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json; charset=utf-8",
-        "x-csrf-token": token,
-      },
-      body: JSON.stringify(data),
-    });
-  }
-  async function run(ids) {
+    throw new TypeError("缺少要修改的标签。");
+  await writeBatches(bookmarkIds, progressBar, async ids => {
+    const changes = [];
+    for (const tags of chunkArray(addTags || [], bookmarkBatchSize))
+      changes.push(() => writeBookmarks("add_tags", { tags, bookmarkIds: ids }));
+    for (const tags of chunkArray(removeTags || [], bookmarkBatchSize))
+      changes.push(() => writeBookmarks("remove_tags", { removeTags: tags, bookmarkIds: ids }));
     if (turboMode) {
-      const requests = [];
-      if (addTags && addTags.length) {
-        const addTagsChunks = chunkArray(addTags, bookmarkBatchSize);
-        for (const tagsChunk of addTagsChunks) {
-          requests.push(
-            fetchRequest("/ajax/illusts/bookmarks/add_tags", {
-              tags: tagsChunk,
-              bookmarkIds: ids,
-            }),
-          );
-        }
-      }
-      if (removeTags && removeTags.length) {
-        const removeTagsChunks = chunkArray(removeTags, bookmarkBatchSize);
-        for (const tagsChunk of removeTagsChunks) {
-          requests.push(
-            fetchRequest("/ajax/illusts/bookmarks/remove_tags", {
-              removeTags: tagsChunk,
-              bookmarkIds: ids,
-            }),
-          );
-        }
-      }
-      if (requests.length > 1) await Promise.all(requests);
-      await delay(500);
+      const results = await Promise.allSettled(changes.map(change => change()));
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
     } else {
-      if (addTags && addTags.length) {
-        await fetchRequest("/ajax/illusts/bookmarks/add_tags", {
-          tags: addTags,
-          bookmarkIds: ids,
-        });
-        await delay(500);
-      }
-      if (removeTags && removeTags.length) {
-        await fetchRequest("/ajax/illusts/bookmarks/remove_tags", {
-          removeTags,
-          bookmarkIds: ids,
-        });
-        await delay(500);
+      for (const [index, change] of changes.entries()) {
+        if (index) await delay(500);
+        if (!window.runFlag) break;
+        await change();
       }
     }
-  }
-
-  let i = 0;
-  for (const ids of chunkArray(bookmarkIds, bookmarkBatchSize)) {
-    if (!window.runFlag) break;
-    await run(ids);
-    if (progressBar) {
-      i++;
-      const offset = Math.min(i * bookmarkBatchSize, bookmarkIds.length);
-      progressBar.innerText = offset + "/" + bookmarkIds.length;
-      const ratio = ((offset / bookmarkIds.length) * 100).toFixed(2);
-      progressBar.style.width = ratio + "%";
-    }
-  }
-  if (progressBar) {
-    progressBar.innerText = bookmarkIds.length + "/" + bookmarkIds.length;
-    progressBar.style.width = "100%";
-  }
+  });
 }
 
-async function updateBookmarkRestrict(
-  bookmarkIds,
-  bookmarkRestrict,
-  progressBar,
-) {
-  if (!bookmarkIds?.length)
-    throw new TypeError("BookmarkIds is undefined or empty array");
+async function updateBookmarkRestrict(bookmarkIds, bookmarkRestrict, progressBar) {
   if (!["public", "private"].includes(bookmarkRestrict))
-    throw new TypeError("Bookmark restrict should be public or private");
-  async function run(ids) {
-    await fetch("/ajax/illusts/bookmarks/edit_restrict", {
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json; charset=utf-8",
-        "x-csrf-token": token,
-      },
-      body: JSON.stringify({ bookmarkIds: ids, bookmarkRestrict }),
-      method: "POST",
-    });
-    await delay(500);
-  }
-  const num = Math.ceil(bookmarkIds.length / bookmarkBatchSize);
-  for (let i of [...Array(num).keys()]) {
-    if (!window.runFlag) break;
-    const ids = bookmarkIds.filter(
-      (_, j) => j >= i * bookmarkBatchSize && j < (i + 1) * bookmarkBatchSize,
-    );
-    await run(ids);
-    if (progressBar) {
-      const offset = i * bookmarkBatchSize;
-      progressBar.innerText = offset + "/" + bookmarkIds.length;
-      const ratio = ((offset / bookmarkIds.length) * 100).toFixed(2);
-      progressBar.style.width = ratio + "%";
-    }
-  }
-  if (progressBar) {
-    progressBar.innerText = bookmarkIds.length + "/" + bookmarkIds.length;
-    progressBar.style.width = "100%";
-  }
+    throw new TypeError("公开范围无效。");
+  await writeBatches(bookmarkIds, progressBar, ids =>
+    writeBookmarks("edit_restrict", { bookmarkIds: ids, bookmarkRestrict }),
+  );
 }
 
 async function clearBookmarkTags(works) {
@@ -539,7 +396,7 @@ async function clearBookmarkTags(works) {
 
   const modal = document.querySelector("#progress_modal");
   // noinspection TypeScriptUMDGlobal
-  const bootstrap_ = bootstrap;
+  const bootstrap_ = unsafeWindow_.bootstrap;
   let instance = bootstrap_.Modal.getInstance(modal);
   if (!instance) instance = new bootstrap_.Modal(modal);
   instance.show();
@@ -575,7 +432,7 @@ async function clearBookmarkTags(works) {
       if (!window.runFlag) break;
       const work = works[index - 1];
       const url = "https://www.pixiv.net/artworks/" + work.id;
-      console.log(index, work.title, work.id, url);
+      if (DEBUG) console.log(index, work.title, work.id, url);
       if (DEBUG) console.log(work);
 
       progressBar.innerText = index + "/" + workLength;
@@ -603,24 +460,13 @@ async function clearBookmarkTags(works) {
 
 async function handleClearBookmarkTags(evt) {
   evt.preventDefault();
-  const selected = [
-    ...document.querySelectorAll("label>div[aria-disabled='true']"),
-  ];
+  const selected = [...document.querySelectorAll(EDIT_CHECKBOX + ":checked")];
   if (!selected.length) return;
-
-  const works = selected
-    .map((el) => {
-      const middleChild = Object.values(
-        el.parentNode.parentNode.parentNode.parentNode,
-      )[0]["child"];
-      const work = middleChild["memoizedProps"]["work"];
-      work.associatedTags =
-        middleChild["child"]["memoizedProps"]["associatedTags"] || [];
-      work.bookmarkId = middleChild["memoizedProps"]["bookmarkId"];
-      return work;
-    })
-    .filter((work) => work.associatedTags.length);
-  await clearBookmarkTags(works);
+  const ids = selected.map(box => artworkId(box.closest("li")));
+  const works = await pageWorks();
+  if (ids.some((id, i) => !works.has(id) || !selected[i].isConnected || !selected[i].checked))
+    throw new Error("无法核对选中的作品，请重新选择。");
+  await clearBookmarkTags(ids.map(id => works.get(id)).filter(work => work.associatedTags.length));
 }
 
 async function deleteTag(tag, publicationType) {
@@ -638,7 +484,7 @@ async function deleteTag(tag, publicationType) {
   window.runFlag = true;
   const modal = document.querySelector("#progress_modal");
   // noinspection TypeScriptUMDGlobal
-  const bootstrap_ = bootstrap;
+  const bootstrap_ = unsafeWindow_.bootstrap;
   let instance = bootstrap_.Modal.getInstance(modal);
   if (!instance) instance = new bootstrap_.Modal(modal);
   await instance.show();
@@ -652,7 +498,6 @@ async function deleteTag(tag, publicationType) {
     progressBar,
     90,
   );
-  console.log(totalBookmarks);
 
   if (window.runFlag) {
     prompt.innerText = `标签${tag}删除中...\nDeleting Tag ${tag}`;
@@ -699,22 +544,11 @@ async function handleLabel(evt) {
   const labelSafe = document.querySelector("#label_safe").value;
   const labelAI = document.querySelector("#label_ai").value;
   const labelAuthor = document.querySelector("#label_author").value;
-  const labelStrict = document.querySelector("#label_strict").value;
+  const labelStrict = document.querySelector("#label_strict").value === "true";
   const exclusion = document
     .querySelector("#label_exclusion")
     .value.split(/[\s\n]/)
     .filter((t) => t);
-
-  console.log("Label Configuration:");
-  console.log(
-    `addFirst: ${addFirst === "true"}; addAllTags: ${
-      addAllTags === "true"
-    }; tagToQuery: ${tagToQuery}; labelR18: ${
-      labelR18 === "true"
-    }; labelSafe: ${labelSafe}; labelAI: ${labelAI}; labelAuthor: ${
-      labelAuthor === "true"
-    }; publicationType: ${publicationType}; exclusion: ${exclusion.join(",")}`,
-  );
 
   if (
     addAllTags === "true" &&
@@ -730,194 +564,188 @@ All tags that come with the work will be first added to your user tags, which ca
   const objDiv = document.querySelector("#label_form");
   objDiv.scrollTop = objDiv.scrollHeight;
 
-  // fetch bookmarks
-  let total, // total bookmarks of specific tag
-    index = 0, // counter of do-while loop
-    offset = 0; // as uncategorized ones will decrease, offset means num of images updated "successfully"
-  // update progress bar
+  let total;
+  let index = 0;
+  let updated = 0;
+  let offset = 0;
+  const seen = new Set();
   const progressBar = document.querySelector("#progress_bar");
-  progressBar.style.width = "0";
-  const intervalId = setInterval(() => {
-    if (total) {
-      progressBar.innerText = index + "/" + total;
-      const ratio = ((index / total) * 100).toFixed(2);
-      progressBar.style.width = ratio + "%";
-      if (!window.runFlag || index === total) {
-        console.log("Progress bar stops updating");
-        clearInterval(intervalId);
-      }
-    }
-  }, 1000);
-  do {
-    const realOffset = tagToQuery === "未分類" ? offset : index;
-    const bookmarks = await fetchBookmarks(
-      uid,
-      tagToQuery,
-      realOffset,
-      publicationType,
-    );
-    if (DEBUG) console.log("Bookmarks", bookmarks);
-    if (!total) total = bookmarks.total;
-    for (let work of bookmarks["works"]) {
-      const url = "https://www.pixiv.net/artworks/" + work.id;
-      if (DEBUG) console.log(index, work.title, work.id, url);
-      index++;
-      // ---- means unavailable, hidden or deleted by author
-      if (work.title === "-----") {
-        offset++;
-        continue;
-      }
-      const workTags = work["tags"];
-      let intersection = [];
-      // add all work tags, and replace those which are defined in synonym dict
-      if (addAllTags === "true")
-        intersection = workTags.map(
-          (workTag) =>
-            Object.keys(synonymDict).find((userTag) =>
-              synonymDict[userTag].includes(workTag),
-            ) || workTag,
-        );
-      if (labelAuthor === "true")
-        workTags.push(work["userName"], work["userId"]);
-      intersection = intersection.concat(
-        [...userTags, ...Object.keys(synonymDict)].filter((userTag) => {
-          // if work tags includes this user tag
-          if (
-            arrayIncludes(workTags, userTag) || // full tag
-            arrayIncludes(workTags, userTag, getWorkTitle) || // work title
-            (arrayIncludes(workTags, userTag, null, getCharacterName) && // char name
-              (!labelStrict ||
-                arrayIncludes(workTags, userTag, null, getWorkTitle))) // not strict or includes work title
-          )
-            return true;
-          // if work tags match a user alias (exact match)
-          return (
-            synonymDict[userTag] &&
-            synonymDict[userTag].find(
-              (alias) =>
-                arrayIncludes(workTags, alias) ||
-                arrayIncludes(workTags, alias, getWorkTitle) || // work title
-                (arrayIncludes(workTags, alias, null, getCharacterName) &&
-                  (!labelStrict ||
-                    arrayIncludes(workTags, alias, null, getWorkTitle))),
-            )
+  function updateProgress() {
+    progressBar.innerText = index + "/" + (total ?? 0);
+    progressBar.style.width = (total ? index / total * 100 : 0) + "%";
+  }
+  updateProgress();
+  const intervalId = setInterval(updateProgress, 1000);
+  try {
+    do {
+      const realOffset = tagToQuery === "未分類" ? offset : index;
+      const bookmarks = await fetchBookmarks(
+        uid,
+        tagToQuery,
+        realOffset,
+        publicationType,
+      );
+      if (!window.runFlag) break;
+      total ??= bookmarks.total;
+      if (index < total && !bookmarks.works.length)
+        throw new Error("收藏列表提前结束，请核对已经处理的作品。");
+      for (const work of bookmarks.works) {
+        if (!window.runFlag) break;
+        const bookmarkId = work.bookmarkData.id;
+        if (!bookmarkId || seen.has(bookmarkId))
+          throw new Error("收藏编号缺失或重复，请刷新后重试。");
+        seen.add(bookmarkId);
+        index++;
+        // ---- means unavailable, hidden or deleted by author
+        if (work.title === "-----") {
+          offset++;
+          continue;
+        }
+        const workTags = [...work.tags];
+        let intersection = [];
+        // add all work tags, and replace those which are defined in synonym dict
+        if (addAllTags === "true")
+          intersection = workTags.map(
+            (workTag) =>
+              Object.keys(synonymDict).find((userTag) =>
+                synonymDict[userTag].includes(workTag),
+              ) || workTag,
           );
-        }),
-      );
-      // if workTags match some alias, add it to the intersection (exact match, with or without work title)
-      intersection = intersection.concat(
-        Object.keys(synonymDict).filter((aliasName) => {
-          if (!synonymDict[aliasName]) {
-            console.log(aliasName, synonymDict[aliasName]);
-            throw new Error("Empty value in synonym dictionary");
-          }
-          if (
-            workTags.some(
-              (workTag) =>
-                arrayIncludes(
-                  synonymDict[aliasName].concat(aliasName),
-                  workTag,
-                  null,
-                  getWorkTitle,
-                ) ||
-                arrayIncludes(
-                  synonymDict[aliasName].concat(aliasName),
-                  workTag,
-                  null,
-                  getCharacterName,
-                ),
+        if (labelAuthor === "true")
+          workTags.push(work.userName, String(work.userId));
+        intersection = intersection.concat(
+          [...userTags, ...Object.keys(synonymDict)].filter((userTag) => {
+            // if work tags includes this user tag
+            if (
+              arrayIncludes(workTags, userTag) || // full tag
+              arrayIncludes(workTags, userTag, getWorkTitle) || // work title
+              (arrayIncludes(workTags, userTag, null, getCharacterName) && // char name
+                (!labelStrict ||
+                  arrayIncludes(workTags, userTag, null, getWorkTitle))) // not strict or includes work title
             )
-          )
-            return true;
-        }),
-      );
-      if (work["xRestrict"] && labelR18 === "true") intersection.push("R-18");
-      if (!work["xRestrict"] && labelSafe === "true") intersection.push("SFW");
-      if (work["aiType"] === 2 && labelAI === "true") intersection.push("AI");
-      // remove duplicate and exclusion
-      intersection = Array.from(new Set(intersection)).filter(
-        (t) => !exclusion.includes(t),
-      );
-
-      const bookmarkId = work["bookmarkData"]["id"];
-      const prevTags = bookmarks["bookmarkTags"][bookmarkId] || [];
-
-      if (!intersection.length && !prevTags.length) {
-        if (addFirst === "true") {
-          const first = workTags
-            .filter(
-              (tag) =>
-                !exclusion.includes(tag) &&
-                tag.length <= 20 &&
-                !tag.includes("入り"),
+              return true;
+            // if work tags match a user alias (exact match)
+            return (
+              synonymDict[userTag] &&
+              synonymDict[userTag].find(
+                (alias) =>
+                  arrayIncludes(workTags, alias) ||
+                  arrayIncludes(workTags, alias, getWorkTitle) || // work title
+                  (arrayIncludes(workTags, alias, null, getCharacterName) &&
+                    (!labelStrict ||
+                      arrayIncludes(workTags, alias, null, getWorkTitle))),
+              )
+            );
+          }),
+        );
+        // if workTags match some alias, add it to the intersection (exact match, with or without work title)
+        intersection = intersection.concat(
+          Object.keys(synonymDict).filter((aliasName) => {
+            if (!synonymDict[aliasName]) {
+              console.log(aliasName, synonymDict[aliasName]);
+              throw new Error("Empty value in synonym dictionary");
+            }
+            if (
+              workTags.some(
+                (workTag) =>
+                  arrayIncludes(
+                    synonymDict[aliasName].concat(aliasName),
+                    workTag,
+                    null,
+                    getWorkTitle,
+                  ) ||
+                  arrayIncludes(
+                    synonymDict[aliasName].concat(aliasName),
+                    workTag,
+                    null,
+                    getCharacterName,
+                  ),
+              )
             )
-            .slice(0, 1); // Can be changed if you want to add more than 1 tag from the same work
-          if (first) {
+              return true;
+          }),
+        );
+        if (work["xRestrict"] && labelR18 === "true") intersection.push("R-18");
+        if (!work["xRestrict"] && labelSafe === "true") intersection.push("SFW");
+        if (work["aiType"] === 2 && labelAI === "true") intersection.push("AI");
+        // remove duplicate and exclusion
+        intersection = Array.from(new Set(intersection)).filter(
+          (t) => !exclusion.includes(t),
+        );
+
+        const prevTags = bookmarks["bookmarkTags"][bookmarkId] || [];
+
+        if (!intersection.length && !prevTags.length) {
+          if (addFirst === "true") {
+            const first = workTags
+              .filter(
+                (tag) =>
+                  !exclusion.includes(tag) &&
+                  tag.length <= 20 &&
+                  !tag.includes("入り"),
+              )
+              .slice(0, 1); // Can be changed if you want to add more than 1 tag from the same work
             intersection.push(...first);
-            userTags.push(...first);
           }
         }
+
+        const addTags = intersection.filter((tag) => !prevTags.includes(tag));
+
+        // 成功加标签的作品会离开未分类列表，下一页只跳过仍在列表内的作品。
+        if (!addTags.length) {
+          offset++;
+          continue;
+        }
+        promptBottom.innerText = "处理中，请勿关闭窗口 / Processing.\n" + work.alt;
+        await updateBookmarkTags([bookmarkId], addTags);
+        updated++;
+        for (const tag of addTags) {
+          if (!userTags.includes(tag)) userTags.push(tag);
+        }
       }
-
-      const addTags = intersection.filter((tag) => !prevTags.includes(tag));
-
-      // for uncategorized
-      if (!intersection.length) {
-        offset++;
-      }
-      if (addTags.length) {
-        if (!DEBUG) console.log(index, work.title, work.id, url);
-        console.log("\tprevTags:", prevTags);
-        console.log("\tintersection:", intersection);
-        console.log("\taddTags:", addTags);
-      } else continue;
-
-      promptBottom.innerText = `处理中，请勿关闭窗口 / Processing. Please do not close the window.\n${work.alt}`;
-      await updateBookmarkTags([bookmarkId], addTags);
-
-      if (!window.runFlag) {
-        promptBottom.innerText =
-          "检测到停止信号，程序已停止运行\nStop signal detected. Program exits.";
-        index = total;
-        break;
-      }
-    }
-  } while (index < total);
-  if (total === 0) {
-    promptBottom.innerText = `指定分类下暂无符合要求的作品，请关闭窗口
+    } while (window.runFlag && index < total);
+    updateProgress();
+    if (total === 0) {
+      promptBottom.innerText = `指定分类下暂无符合要求的作品，请关闭窗口
   Works needed to be labeled not found. Please close the window.
   `;
-  } else if (window.runFlag) {
-    promptBottom.innerText = `自动添加标签已完成，请关闭窗口并刷新网页
+    } else if (window.runFlag) {
+      promptBottom.innerText = `自动添加标签已完成，已更新 ${updated}，已跳过 ${index - updated}。请刷新页面。
   Auto labeling finished successfully. Please close the window and refresh.
   `;
+    } else {
+      promptBottom.innerText =
+        "检测到停止信号，程序已停止运行\nStop signal detected. Program exits.";
+    }
+  } catch (err) {
+    promptBottom.innerText = `处理中出现错误，程序已停止。已更新 ${updated} 项。\nAn error occurred. Program exits.\n${err.message}`;
+    throw err;
+  } finally {
+    clearInterval(intervalId);
+    window.runFlag = false;
   }
-  window.runFlag = false;
 }
 
 let prevSearch, searchBatch, searchResults, searchOffset, totalBookmarks;
 async function handleSearch(evt) {
   evt.preventDefault();
 
-  let searchMode = 0;
-  let searchString = document.querySelector("#search_value")?.value;
+  let searchStringArray;
+  let searchConfigs;
   if (
     document.querySelector("#basic_search_field").className.includes("d-none")
   ) {
-    searchMode = 1;
-    searchString = [...document.querySelectorAll(".advanced_search_field")]
-      .map((el) => el.value.split(" ")[0])
-      .join(" ");
-  }
-  searchString = searchString.replace(/！/g, "!").trim();
-  const searchStringArray = searchString.split(" ");
-  let searchConfigs = Array(searchStringArray.length).fill(Array(4).fill(true));
-  if (searchMode) {
+    const fields = [...document.querySelectorAll(".advanced_search_field")];
+    searchStringArray = fields.map((el) => el.value.replace(/！/g, "!").trim());
     const advanced = document.querySelector("#advanced_search_fields");
     const configContainers = [...advanced.querySelectorAll(".row")];
     searchConfigs = configContainers.map((el) =>
       [...el.querySelectorAll("input")].map((i) => i.checked),
     );
+  } else {
+    const searchString = document.querySelector("#search_value").value.replace(/！/g, "!").trim();
+    searchStringArray = searchString.split(" ");
+    searchConfigs = Array(searchStringArray.length).fill(Array(4).fill(true));
   }
 
   const matchPattern = document.querySelector("#search_exact_match").value;
@@ -926,7 +754,7 @@ async function handleSearch(evt) {
   const tagToQuery = document.querySelector("#search_select_tag").value;
   const publicationType = document.querySelector("#search_publication").value;
   const newSearch = {
-    searchString,
+    searchStringArray,
     searchConfigs,
     matchPattern,
     tagsLengthMatch,
@@ -967,36 +795,36 @@ async function handleSearch(evt) {
   spinner.style.display = "block";
 
   // noinspection TypeScriptUMDGlobal
-  const bootstrap_ = bootstrap;
+  const bootstrap_ = unsafeWindow_.bootstrap;
   const collapseIns = bootstrap_.Collapse.getInstance(
     document.querySelector("#advanced_search"),
   );
   if (collapseIns) collapseIns.hide();
 
-  let includeArray = searchStringArray.filter(
-    (el) => el.length && !el.includes("!"),
+  const searchTerms = searchStringArray.map((keyword, index) => ({
+    keyword,
+    config: searchConfigs[index],
+  }));
+  const includeArray = searchTerms.filter(
+    (term) => term.keyword.length && !term.keyword.startsWith("!"),
   );
-  let excludeArray = searchStringArray
-    .filter((el) => el.length && el.includes("!"))
-    .map((el) => el.slice(1));
-
-  console.log("Search Configuration:", searchConfigs);
-  console.log(
-    `matchPattern: ${matchPattern}; tagsLengthMatch: ${tagsLengthMatch}; tagToQuery: ${tagToQuery}; publicationType: ${publicationType}`,
-  );
-  console.log("includeArray:", includeArray, "excludeArray", excludeArray);
+  const excludeArray = searchTerms
+    .filter((term) => term.keyword.length && term.keyword.startsWith("!"))
+    .map((term) => ({ ...term, keyword: term.keyword.slice(1) }));
 
   const textColor = theme ? "rgba(0, 0, 0, 0.88)" : "rgba(255, 255, 255, 0.88)";
 
   const searchPrompt = document.querySelector("#search_prompt");
   let index = 0; // index for current search batch
   do {
+    if (!window.runFlag) break;
     const bookmarks = await fetchBookmarks(
       uid,
       tagToQuery,
       searchOffset,
       publicationType,
     );
+    if (!window.runFlag) break;
     searchPrompt.innerText = `
     当前搜索进度 / Searched：${searchOffset} / ${totalBookmarks}
   `;
@@ -1018,13 +846,12 @@ async function handleSearch(evt) {
       work.bookmarkTags = bookmarkTags;
       const workTags = work["tags"];
 
-      const ifInclude = (keyword) => {
+      const ifInclude = (term) => {
+        const keyword = term.keyword;
+        const config = term.config;
         // especially, R-18 tag is labelled in work
         if (["R-18", "r-18", "R18", "r18"].includes(keyword))
           return work["xRestrict"];
-
-        const index = searchStringArray.findIndex((kw) => kw.includes(keyword));
-        const config = searchConfigs[index];
         if (DEBUG) console.log(keyword, config);
 
         // convert input keyword to a user tag
@@ -1098,7 +925,7 @@ async function handleSearch(evt) {
     `;
   }
   spinner.style.display = "none";
-  console.log(searchResults);
+  if (DEBUG) console.log("[Pixiv Bookmark Plus] 搜索结果数", searchResults.length);
   window.runFlag = false;
 }
 
@@ -1314,6 +1141,7 @@ function galleryMode(evt, work) {
 
 let prevTag,
   prevRestriction,
+  prevPublicationType,
   totalAvailable,
   generatorBookmarks,
   generatedResults,
@@ -1332,7 +1160,6 @@ async function handleGenerate(evt) {
   const restriction = document.querySelector(
     "#generator_form_restriction",
   ).value;
-  console.log(tag, batchSize, publicationType, restriction);
   if (
     !tag &&
     !confirm(
@@ -1349,8 +1176,13 @@ async function handleGenerate(evt) {
   const display = document.querySelector("#generator_display");
   display.classList.remove("d-none");
   const prompt = document.querySelector("#generator_save_tag_prompt");
-  if (prevTag !== tag || !generatorBookmarks?.length) {
+  if (
+    prevTag !== tag ||
+    prevPublicationType !== publicationType ||
+    !generatorBookmarks?.length
+  ) {
     prevTag = tag;
+    prevPublicationType = publicationType;
     prevRestriction = null;
     generatorDisplayLimit = 12;
     generatorBookmarks = [];
@@ -1371,6 +1203,12 @@ async function handleGenerate(evt) {
       generatorBookmarks.push(...bookmarks["works"]);
       offset = generatorBookmarks.length;
     } while (offset < total);
+    if (!window.runFlag || offset < total) {
+      generatorBookmarks = [];
+      prompt.innerText = "已停止加载 / Stopped";
+      document.querySelector("#generator_spinner").classList.add("d-none");
+      return;
+    }
     prompt.classList.add("d-none");
     window.runFlag = false;
     shuffle(generatorBookmarks);
@@ -1378,21 +1216,17 @@ async function handleGenerate(evt) {
   if (prevRestriction !== restriction) {
     prevRestriction = restriction;
     generatorBatchNum = -1;
-    if (restriction !== "all") {
-      generatorBookmarks.forEach((w) => {
-        w.used = !!(
-          (restriction === "sfw" && w["xRestrict"]) ||
-          (restriction === "nsfw" && !w["xRestrict"])
-        );
-      });
-    }
+    generatorBookmarks.forEach(work => {
+      work.used = !!((restriction === "sfw" && work.xRestrict) ||
+        (restriction === "nsfw" && !work.xRestrict));
+    });
     totalAvailable = generatorBookmarks.filter((w) => !w.used).length;
     document.querySelector("#generator_spinner").classList.add("d-none");
-    console.log(generatorBookmarks);
   }
   if (!totalAvailable) {
     display.classList.add("d-none");
-    prompt.innerText = "图片加载失败 / Image Loading Failed";
+    prompt.classList.remove("d-none");
+    prompt.innerText = "没有符合条件的收藏 / No matching bookmarks";
     return;
   }
   document.querySelector("#generator_form_buttons").classList.remove("d-none");
@@ -1445,7 +1279,7 @@ function shuffle(array) {
 const hold = false;
 function createModalElements() {
   // noinspection TypeScriptUMDGlobal
-  const bootstrap_ = bootstrap;
+  const bootstrap_ = unsafeWindow_.bootstrap;
   const bgColor = theme ? "bg-white" : "bg-dark";
   const textColor = theme ? "text-lp-dark" : "text-lp-light";
   addStyle(`
@@ -2021,12 +1855,15 @@ function createModalElements() {
       resultsDiv.removeChild(resultsDiv.firstChild);
     }
   });
-  generatorButtons[1].addEventListener("click", async () => {
+  generatorButtons[1].addEventListener("click", runAction(async () => {
     window.runFlag = true;
     const tag = document.querySelector("#generator_select_tag").value;
     const restriction = document.querySelector(
       "#generator_form_restriction",
     ).value;
+    if (!generatorBookmarks?.length || tag !== prevTag ||
+        document.querySelector("#generator_form_publication").value !== prevPublicationType)
+      throw new Error("筛选条件已改变，请重新加载随机图片。");
     const availableBookmarks = generatorBookmarks.filter(
       (w) =>
         restriction === "all" ||
@@ -2052,7 +1889,7 @@ function createModalElements() {
     }
     window.runFlag = false;
     prompt.classList.add("d-none");
-  });
+  }));
   generatorModal
     .querySelector("#generator_footer_button")
     .addEventListener("click", () => generatorButtons[2].click());
@@ -2195,8 +2032,8 @@ function createModalElements() {
         <hr class="my-3" />
         <div class="mb-4" id="feature_switch_tag_dialog">
           <div class="fw-light mb-3">
-            替换标签选择对话框，原生对话框使用收藏数进行排序，替换后将依照读音、作品、角色等进行排序<br />
-            Replace the native tag-selection dialog, which uses the number of works to sort. New dialog will display the tags in alphabetical order, divided by characters and others.
+            在收藏页导航栏显示按名称排序的收藏标签，支持切换到未分类作品。<br />
+            Show sorted bookmark tags and uncategorized works in the profile navigation.
           </div>
           <button class="btn btn-outline-primary">${
             tagSelectionDialog ? "禁用 / Disable" : "启用 / Enable"
@@ -2243,12 +2080,10 @@ function createModalElements() {
     .querySelector("#feature_tag_buttons")
     .querySelectorAll("button");
   async function featureFetchWorks(tag, publicationType, progressBar) {
-    if (window.runFlag === false) return;
+    if (window.runFlag === false) throw new Error("已停止读取收藏。");
     window.runFlag = true;
-    const tag_ = tag || featureTag.value;
+    const tag_ = tag ?? featureTag.value;
     const publicationType_ = publicationType || featurePublicationType.value;
-    if (tag_ === "" && cachedBookmarks[publicationType_])
-      return cachedBookmarks[publicationType_];
     const progressBar_ = progressBar || featureProgressBar;
     featurePrompt.innerText =
       "正在获取收藏夹信息 / Fetching bookmark information";
@@ -2260,12 +2095,10 @@ function createModalElements() {
       progressBar_,
     );
     if (DEBUG) console.log(totalWorks);
-    if (tag_ === "" && totalWorks)
-      cachedBookmarks[publicationType_] = totalWorks;
-    return totalWorks || [];
+    return totalWorks;
   }
   // toggle publication type
-  featureTagButtons[0].addEventListener("click", () =>
+  featureTagButtons[0].addEventListener("click", runAction(() =>
     featureFetchWorks().then(async (works) => {
       if (!works?.length) {
         return alert(
@@ -2299,20 +2132,20 @@ All works of tag ${tag || "All Works"} and type ${
         instance.hide();
         if (window.runFlag && !hold) window.location.reload();
       }, 1000);
-    }),
+    })),
   );
   // delete tag
-  featureTagButtons[1].addEventListener("click", async () => {
+  featureTagButtons[1].addEventListener("click", runAction(async () => {
     const publicationType = featurePublicationType.value;
     const tag = featureTag.value;
     await deleteTag(tag, publicationType);
-  });
+  }));
   // clear tag
-  featureTagButtons[2].addEventListener("click", () =>
-    featureFetchWorks().then(clearBookmarkTags),
+  featureTagButtons[2].addEventListener("click", runAction(() =>
+    featureFetchWorks().then(clearBookmarkTags)),
   );
   // rename tag
-  featureTagButtons[3].addEventListener("click", async () => {
+  featureTagButtons[3].addEventListener("click", runAction(async () => {
     const tag = featureTag.value;
     let newName = featureModal.querySelector(
       "input#feature_new_tag_name",
@@ -2336,13 +2169,32 @@ All works of tag ${tag || "All Works"} and type ${
 Tag ${tag} will be renamed to ${newName}.\n All related works (both public and private) will be updated. Is this okay?`)
     )
       return;
+    if (!token) throw new Error("缺少收藏操作令牌，请刷新后重试。");
+    window.runFlag = true;
+    featurePrompt.innerText = "更新中 / Updating";
+    featurePrompt.classList.remove("d-none");
+    featureProgress.classList.remove("d-none");
+    await writeBookmarks("rename_tag", { newTagName: newName, oldTagName: tag });
+    const startTime = Date.now();
+    while (true) {
+      await delay(1000);
+      if (!window.runFlag) throw new Error("已停止查询，请刷新确认服务器上的标签名称。");
+      const progressResponse = await fetch("/ajax/illusts/bookmarks/rename_tag_progress?lang=" + lang);
+      const result = await progressResponse.json();
+      if (!progressResponse.ok || result.error || typeof result.body?.isInProgress !== "boolean")
+        throw new Error("无法确认重命名结果，请刷新后核对。");
+      if (!result.body.isInProgress) break;
+      const elapsed = (Date.now() - startTime) / 1000;
+      const ratio = Math.min(elapsed / (elapsed + result.body.estimatedSeconds) * 100, 99);
+      featureProgressBar.style.width = ratio.toFixed(2) + "%";
+    }
     const updateDict = featureModal.querySelector(
       "#feature_tag_update_dict",
     ).checked;
     if (updateDict && synonymDict[tag]) {
       const value = synonymDict[tag];
       delete synonymDict[tag];
-      synonymDict[newName] = value;
+      synonymDict[newName] = [...new Set([...(synonymDict[newName] || []), ...value])];
       const newDict = {};
       for (let key of sortByParody(Object.keys(synonymDict))) {
         newDict[key] = synonymDict[key];
@@ -2350,50 +2202,16 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
       synonymDict = newDict;
       setValue("synonymDict", synonymDict);
     }
-    const startTime = Date.now();
-    featurePrompt.innerText = "更新中 / Updating";
-    featurePrompt.classList.remove("d-none");
-    featureProgress.classList.remove("d-none");
-    const id = setInterval(() => {
-      fetch(
-        `https://www.pixiv.net/ajax/illusts/bookmarks/rename_tag_progress?lang=${lang}`,
-      )
-        .then((resRaw) => resRaw.json())
-        .then((res) => {
-          if (res.body["isInProgress"]) {
-            const estimate = res.body["estimatedSeconds"];
-            const elapsed = (Date.now() - startTime) / 1000;
-            const ratio =
-              Math.min((elapsed / (elapsed + estimate)) * 100, 100).toFixed(2) +
-              "%";
-            featureProgressBar.innerText = ratio;
-            featureProgressBar.style.width = ratio;
-          } else {
-            clearInterval(id);
-            featureProgressBar.innerText = "100%";
-            featureProgressBar.style.width = "100%";
-            featurePrompt.innerText = "更新成功 / Update Successfully";
-            setTimeout(() => {
-              if (!hold) window.location.reload();
-            }, 1000);
-          }
-        });
-    }, 1000);
-    await fetch("https://www.pixiv.net/ajax/illusts/bookmarks/rename_tag", {
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json; charset=utf-8",
-        "x-csrf-token": token,
-      },
-      body: JSON.stringify({ newTagName: newName, oldTagName: tag }),
-      method: "POST",
-    });
-  });
+    featureProgressBar.innerText = "100%";
+    featureProgressBar.style.width = "100%";
+    featurePrompt.innerText = "更新成功 / Update Successfully";
+    if (!hold) window.location.reload();
+  }));
   // batch removing invalid bookmarks
   const batchRemoveButton = featureModal
     .querySelector("#feature_batch_remove_invalid_buttons")
     .querySelector("button");
-  batchRemoveButton.addEventListener("click", async () => {
+  batchRemoveButton.addEventListener("click", runAction(async () => {
     const display = featureModal.querySelector(
       "#feature_batch_remove_invalid_display",
     );
@@ -2441,7 +2259,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
         const labelButton = document.createElement("button");
         labelButton.className = "btn btn-outline-primary";
         labelButton.innerText = "标记失效 / Label As Invalid";
-        labelButton.addEventListener("click", async (evt) => {
+        labelButton.addEventListener("click", runAction(async (evt) => {
           evt.preventDefault();
           if (
             !window.confirm(
@@ -2468,11 +2286,11 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
           setTimeout(() => {
             if (window.runFlag && !hold) window.location.reload();
           }, 1000);
-        });
+        }));
         const removeButton = document.createElement("button");
         removeButton.className = "btn btn-outline-danger ms-auto";
         removeButton.innerText = "确认删除 / Confirm Removing";
-        removeButton.addEventListener("click", async (evt) => {
+        removeButton.addEventListener("click", runAction(async (evt) => {
           evt.preventDefault();
           if (
             !window.confirm(
@@ -2494,7 +2312,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
           setTimeout(() => {
             if (window.runFlag && !hold) window.location.reload();
           }, 1000);
-        });
+        }));
         buttonContainer.appendChild(labelButton);
         buttonContainer.appendChild(removeButton);
         display.appendChild(buttonContainer);
@@ -2506,13 +2324,13 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
       featurePrompt.innerText = "操作中断 / Operation Aborted";
     }
     delete window.runFlag;
-  });
+  }));
   // bookmarks related
   const featureBookmarkButtons = featureModal
     .querySelector("#feature_bookmark_buttons")
     .querySelectorAll("button");
   // backup
-  featureBookmarkButtons[0].addEventListener("click", async () => {
+  featureBookmarkButtons[0].addEventListener("click", runAction(async () => {
     featureProgress.classList.remove("d-none");
     const show = await featureFetchWorks("", "show", featureProgressBar);
     const hide = await featureFetchWorks("", "hide", featureProgressBar);
@@ -2533,7 +2351,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
       featurePrompt.innerText = "操作中断 / Operation Aborted";
     }
     delete window.runFlag;
-  });
+  }));
   // lookup invalid
   const featureBookmarkDisplay = featureModal.querySelector(
     "#feature_bookmark_display",
@@ -2559,7 +2377,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
           }
         }
         try {
-          eval("json = " + evt.target.result.toString());
+          json = JSON.parse(evt.target.result);
           if (!json["show"])
             return alert(
               "请检查是否加载了正确的收藏夹备份\nPlease check if the backup file is correct",
@@ -2640,7 +2458,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
       reader.onload = async (evt) => {
         let json = {};
         try {
-          eval("json = " + evt.target.result.toString());
+          json = JSON.parse(evt.target.result);
           if (!json["show"])
             return alert(
               "请检查是否加载了正确的收藏夹备份\nPlease check if the backup file is correct",
@@ -2658,10 +2476,10 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
           const tagHide = json["hide"]
             .map((w) => w.associatedTags || [])
             .reduce((a, b) => [...new Set(a.concat(b))], []);
-          console.log("tagShow", tagShow);
-          console.log("tagHide", tagHide);
+          if (DEBUG) console.log("tagShow", tagShow);
+          if (DEBUG) console.log("tagHide", tagHide);
           const tagAll = sortByParody([...new Set(tagShow.concat(tagHide))]);
-          console.log("tagAll", tagAll);
+          if (DEBUG) console.log("tagAll", tagAll);
           const optionAll = document.createElement("option");
           optionAll.value = "";
           optionAll.innerText = `所有收藏 / All Works (${json["show"].length}, ${json["hide"].length})`;
@@ -2700,7 +2518,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
     });
     input.click();
   });
-  importBookmarkButtons[1].addEventListener("click", async () => {
+  importBookmarkButtons[1].addEventListener("click", runAction(async () => {
     if (!window.bookmarkImport?.["show"])
       return alert("加载收藏夹备份失败！\nFail to load backup bookmarks");
     const json = window.bookmarkImport;
@@ -2722,7 +2540,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
     importWorks.reverse();
 
     featureProgress.classList.remove("d-none");
-    const existWorks = await featureFetchWorks(tag, pub, featureProgressBar);
+    const existWorks = await featureFetchWorks("", pub, featureProgressBar);
     featurePrompt.classList.remove("d-none");
 
     const errorList = [];
@@ -2739,9 +2557,8 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
         continue;
       }
       if (!associatedTags) associatedTags = [];
-      const ew = existWorks.find((ew) => ew.id === id);
+      const ew = existWorks.find(ew => String(ew.id) === String(id));
       if (ew) {
-        // note that when work does not have target tag but is in exist bookmarked works, skip will not take effect
         if (mode === "skip") continue;
         const diff = (ew.associatedTags || []).filter(
           (t) => !associatedTags.includes(t),
@@ -2749,7 +2566,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
         associatedTags = associatedTags.filter(
           (t) => !(ew.associatedTags || []).includes(t),
         );
-        if (!associatedTags) continue;
+        if (!associatedTags.length && (mode !== "override" || !diff.length)) continue;
         if (mode === "merge")
           await updateBookmarkTags([ew["bookmarkData"]["id"]], associatedTags);
         else if (mode === "override")
@@ -2759,15 +2576,11 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
             diff,
           );
       } else {
-        const resRaw = await addBookmark(id, restrict, associatedTags);
-        if (!resRaw.ok) {
-          const res = await resRaw.json();
-          errorList.push({ ...res, ...w });
-        }
+        await addBookmark(id, restrict, associatedTags);
       }
       featurePrompt.innerText = alt;
-      featureProgressBar.innerText = i + "/" + importWorks.length;
-      const ratio = ((i / importWorks.length) * 100).toFixed(2);
+      featureProgressBar.innerText = (i + 1) + "/" + importWorks.length;
+      const ratio = (((i + 1) / importWorks.length) * 100).toFixed(2);
       featureProgressBar.style.width = ratio + "%";
     }
     if (!window.runFlag) {
@@ -2777,7 +2590,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
       featureProgress.classList.add("d-none");
     }
     if (errorList.length) {
-      console.log(errorList);
+      if (DEBUG) console.log(errorList);
       featurePrompt.innerText = "部分导入成功 / Import Partially Successful";
       featureBookmarkDisplay.classList.remove("d-none");
       featureBookmarkDisplay.innerText = errorList
@@ -2801,7 +2614,7 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
         })
         .join("\n\n");
     }
-  });
+  }));
   // switch dialog
   const switchDialogButtons = featureModal
     .querySelector("#feature_switch_tag_dialog")
@@ -2821,7 +2634,6 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
   });
 
   // all tags selection modal
-  const c_ = ALL_TAGS_CONTAINER.slice(1);
   const allTagsModal = document.createElement("div");
   allTagsModal.className = "modal fade";
   allTagsModal.id = "all_tags_modal";
@@ -2832,71 +2644,19 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
         <h5 class="modal-title">收藏标签一栏 / All Bookmark Tags</h5>
         <button class="btn btn-close btn-close-empty ms-auto" data-bs-dismiss="modal">${svgClose}</button>
       </div>
-      <div class="modal-body p-4"><div class="${c_} mb-4"></div><div class="hpRxDJ"></div></div>
+      <div class="modal-body p-4"></div>
     </div>`;
-  const parodyContainer = allTagsModal.querySelector(ALL_TAGS_CONTAINER);
-  const characterContainer = [
-    ...allTagsModal.querySelectorAll(ALL_TAGS_CONTAINER),
-  ][1];
-  userTags.forEach((tag) => {
-    const d = document.createElement("div");
-    d.className = "sc-1jxp5wn-2 cdeTmC";
-    d.innerHTML = `
-        <div class="sc-d98f2c-0 sc-1ij5ui8-1 RICfj sc-1xl36rp-0 iyuGOa" role="button">
-          <div class="sc-1xl36rp-1 iUPWKW">
-            <div class="sc-1xl36rp-2 bIDszS">
-              <div title="#${tag}" class="sc-1utla24-0 bTtACY">#${tag}</div>
-            </div>
-          </div>
-        </div>`;
-    d.addEventListener("click", async () => {
-      try {
-        const c0 = document.querySelector(ALL_TAGS_MODAL_CONTAINER);
-        const c1 = c0.lastElementChild;
-        let lastScrollTop = -1;
-        let targetDiv;
-        let i = 0;
-        while (
-          c1.scrollTop !== lastScrollTop &&
-          !targetDiv &&
-          i < userTags.length
-        ) {
-          targetDiv = [...c1.firstElementChild.children].find((el) =>
-            el.textContent.includes(tag),
-          );
-          if (!targetDiv) {
-            c1.scrollTop = parseInt(
-              c1.firstElementChild.lastElementChild.style.top,
-            );
-            if ("onscrollend" in window)
-              await new Promise((r) =>
-                c1.addEventListener("scrollend", () => r(), { once: true }),
-              );
-            else {
-              let j = 0,
-                lastText = c1.firstElementChild.lastElementChild.textContent;
-              while (
-                j < 10 &&
-                lastText === c1.firstElementChild.lastElementChild.textContent
-              ) {
-                console.log("wait");
-                await new Promise((r) => setTimeout(r, 100));
-                j++;
-              }
-            }
-          }
-          i++;
-        }
-        if (targetDiv) {
-          targetDiv.firstElementChild.click();
-          allTagsModal.querySelector("button.btn-close").click();
-        }
-      } catch (err) {
-        window.alert(`${err.name}: ${err.message}\n${err.stack}`);
-      }
-    });
-    if (tag.includes("(")) characterContainer.appendChild(d);
-    else parodyContainer.appendChild(d);
+  const tags = allTagsModal.querySelector(".modal-body");
+  for (const tag of ["未分類", ...userTags]) {
+    const link = document.createElement("a");
+    link.className = "btn btn-outline-secondary m-1";
+    link.textContent = "#" + tag;
+    link.href = "/users/" + uid + "/bookmarks/artworks/" + encodeURIComponent(tag);
+    tags.appendChild(link);
+  }
+  allTagsModal.addEventListener("show.bs.modal", () => {
+    const rest = updateWorkInfo().restrict ? "hide" : "show";
+    for (const link of tags.querySelectorAll("a")) link.search = "?rest=" + rest;
   });
 
   const progressModal = document.createElement("div");
@@ -2925,55 +2685,39 @@ Tag ${tag} will be renamed to ${newName}.\n All related works (both public and p
     "#progress_modal_progress_bar",
   );
 
-  const body = document.querySelector("body");
-  body.appendChild(labelModal);
-  body.appendChild(searchModal);
-  body.appendChild(generatorModal);
-  body.appendChild(featureModal);
-  body.appendChild(progressModal);
-  body.appendChild(allTagsModal);
+  for (const modal of [labelModal, searchModal, generatorModal, featureModal, progressModal, allTagsModal]) {
+    modal.dataset.pbp = "";
+    document.body.appendChild(modal);
+  }
 }
 
 async function fetchUserTags() {
   const tagsRaw = await fetch(
     `/ajax/user/${uid}/illusts/bookmark/tags?lang=${lang}`,
   );
+  if (!tagsRaw.ok) throw new Error("读取收藏标签失败 HTTP " + tagsRaw.status);
   const tagsObj = await tagsRaw.json();
-  if (tagsObj.error === true)
-    return alert(
-      `获取tags失败
-    Fail to fetch user tags` +
-        "\n" +
-        decodeURI(tagsObj.message),
-    );
+  if (tagsObj.error || !Array.isArray(tagsObj.body?.public) || !Array.isArray(tagsObj.body?.private))
+    throw new Error(tagsObj.message || "收藏标签数据不完整。");
   userTagDict = tagsObj.body;
   const userTagsSet = new Set();
-  const addTag2Set = (tag) => {
-    try {
-      userTagsSet.add(decodeURI(tag));
-    } catch (err) {
-      userTagsSet.add(tag);
-      if (err.message !== "URI malformed") {
-        console.log("[Label Pixiv] Error!");
-        console.log(err.name, err.message);
-        console.log(err.stack);
-        window.alert(`加载标签%{tag}时出现错误，请按F12打开控制台截图错误信息并反馈至GitHub。
-Error loading tag ${tag}. Please press F12 and take a screenshot of the error message in the console and report it to GitHub.`);
-      }
-    }
-  };
-  for (let obj of userTagDict.public) {
-    addTag2Set(obj.tag);
-  }
-  for (let obj of userTagDict["private"]) {
-    addTag2Set(obj.tag);
+  for (const item of [...userTagDict.public, ...userTagDict.private]) {
+    if (typeof item.tag === "string") userTagsSet.add(item.tag);
   }
   userTagsSet.delete("未分類");
   return sortByParody(Array.from(userTagsSet));
 }
 
 async function fetchTokenPolyfill() {
-  // get token
+  const globalData = document.querySelector('meta[name="global-data"]')?.content;
+  if (globalData) {
+    try {
+      const data = JSON.parse(globalData);
+      if (String(data.userData?.id) === uid && data.token) return data.token;
+    } catch {
+      if (DEBUG) console.warn("[Pixiv Bookmark Plus] 无法读取页面用户信息。");
+    }
+  }
   const userRaw = await fetch(
     "/bookmark_add.php?type=illust&illust_id=83540927",
   );
@@ -2983,398 +2727,274 @@ async function fetchTokenPolyfill() {
     throw new Error();
   }
   const userRes = await userRaw.text();
-  const tokenPos = userRes.indexOf("pixiv.context.token");
-  const tokenEnd = userRes.indexOf(";", tokenPos);
-  return userRes.slice(tokenPos, tokenEnd).split('"')[1];
+  const value = userRes.match(/pixiv\.context\.token\s*=\s*["']([^"']+)["']/)?.[1];
+  if (!value) throw new Error("无法读取收藏操作令牌。");
+  return value;
 }
 
-async function updateWorkInfo(bookmarkTags) {
-  const el = await waitForDom(WORK_SECTION);
-  let workInfo = {};
-  for (let i = 0; i < 100; i++) {
-    workInfo = Object.values(el)[0]["memoizedProps"]["children"][2]["props"];
-    if (Object.keys(workInfo).length) break;
-    else await delay(200);
-  }
-  if (bookmarkTags) {
-    [...el.querySelectorAll("li")].forEach((li, i) => {
-      workInfo["works"][i].associatedTags =
-        Object.values(li)[0].child.child["memoizedProps"].associatedTags;
-    });
-  }
-  const page = window.location.search.match(/p=(\d+)/)?.[1] || 1;
-  workInfo.page = parseInt(page);
-  return workInfo;
-}
-
-async function initializeVariables() {
-  async function polyfill() {
-    try {
-      const dataLayer = unsafeWindow_["dataLayer"][0];
-      uid = dataLayer["user_id"];
-      lang = dataLayer["lang"];
-      token = await fetchTokenPolyfill();
-      pageInfo.userId = window.location.href.match(/users\/(\d+)/)?.[1];
-      pageInfo.client = { userId: uid, lang, token };
-    } catch (err) {
-      console.log(err);
-      console.log("[Label Bookmarks] Initializing Failed");
-    }
-  }
-
+function bookmarkPage() {
+  const match = location.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]+)?\/)?users\/(\d+)\/bookmarks\/artworks(?:\/([^/]+))?\/?$/i);
+  if (!match) return null;
+  const client = unsafeWindow_.dataLayer?.find(item => item?.user_id);
+  if (!client || String(client.user_id) !== match[1]) return null;
+  let tag;
   try {
-    if (DEBUG) console.log("[Label Bookmarks] Initializing Variables");
-    pageInfo = Object.values(document.querySelector(BANNER))[0]["return"][
-      "return"
-    ]["memoizedProps"];
-    if (DEBUG) console.log("[Label Bookmarks] Page Info", pageInfo);
-    uid = pageInfo["client"]["userId"];
-    token = pageInfo["client"]["token"];
-    lang = pageInfo["client"]["lang"];
-    if (!uid || !token || !lang) await polyfill();
-  } catch (err) {
-    console.log(err);
-    await polyfill();
+    tag = decodeURIComponent(match[2] || "");
+  } catch {
+    return null;
   }
+  const params = new URLSearchParams(location.search);
+  const rest = params.get("rest") || "show";
+  if (!["hide", "show"].includes(rest)) return null;
+  return {
+    userId: match[1],
+    lang: client.lang || document.documentElement.lang || "en",
+    tag,
+    restrict: rest === "hide",
+    page: Number(params.get("p")) || 1,
+  };
+}
 
-  userTags = await fetchUserTags();
+function updateWorkInfo() {
+  const page = bookmarkPage();
+  if (!page || uid !== page.userId) throw new Error("请返回本人的插画收藏页。");
+  return page;
+}
 
-  // workType = Object.values(document.querySelector(".sc-1x9383j-0"))[0].child["memoizedProps"]["workType"];
+function profileNavigation(userId) {
+  const path = "/users/" + userId;
+  return [...document.querySelectorAll("nav")].find(nav => {
+    const paths = [...nav.querySelectorAll("a[href]")].map(link => link.pathname);
+    return !nav.closest('[hidden], [aria-hidden="true"]') && paths.some(p => p.endsWith(path)) &&
+      paths.some(p => p.endsWith(path + "/bookmarks/artworks") || p.includes(path + "/bookmarks/artworks/"));
+  });
+}
 
-  // switch between default and dark theme
-  const themeDiv = document.querySelector(THEME_CONTAINER);
+function initializeVariables(page) {
+  uid = page.userId;
+  lang = page.lang;
+  const dict = getValue("synonymDict", {});
+  synonymDict = Object.fromEntries(Object.entries(dict || {}).filter(
+    ([, aliases]) => Array.isArray(aliases) && aliases.every(tag => typeof tag === "string"),
+  ));
+  const themeDiv = document.documentElement;
   theme = themeDiv.getAttribute("data-theme") === "light";
   new MutationObserver(() => {
     theme = themeDiv.getAttribute("data-theme") === "light";
-    const prevBgColor = theme ? "bg-dark" : "bg-white";
-    const bgColor = theme ? "bg-white" : "bg-dark";
-    const prevTextColor = theme ? "text-lp-light" : "text-lp-dark";
-    const textColor = theme ? "text-lp-dark" : "text-lp-light";
-    [...document.querySelectorAll(".bg-dark, .bg-white")].forEach((el) => {
-      el.classList.replace(prevBgColor, bgColor);
+    const from = theme ? "dark" : "white";
+    const to = theme ? "white" : "dark";
+    document.querySelectorAll("[data-pbp], [data-pbp] *").forEach(el => {
+      el.classList.replace("bg-" + from, "bg-" + to);
+      el.classList.replace(theme ? "text-lp-light" : "text-lp-dark",
+        theme ? "text-lp-dark" : "text-lp-light");
     });
-    [...document.querySelectorAll(".text-lp-dark, .text-lp-light")].forEach(
-      (el) => {
-        el.classList.replace(prevTextColor, textColor);
-      },
-    );
-    const prevClearTag = theme ? "dydUg" : "jbzOgz";
-    const clearTag = theme ? "jbzOgz" : "dydUg";
-    const clearTagsButton = document.querySelector("#clear_tags_button");
-    if (clearTagsButton)
-      clearTagsButton.children[0].classList.replace(prevClearTag, clearTag);
-  }).observe(themeDiv, { attributes: true });
-
-  synonymDict = getValue("synonymDict", {});
-  if (Object.keys(synonymDict).length) {
-    // remove empty values on load, which could be caused by unexpected interruption
-    for (let key of Object.keys(synonymDict)) {
-      if (!synonymDict[key]) delete synonymDict[key];
-    }
-    setValue("synonymDict", synonymDict);
-  }
-  if (DEBUG) console.log("[Label Bookmarks] Initialized");
+  }).observe(themeDiv, { attributeFilter: ["data-theme"] });
 }
 
-const maxRetries = 100;
-async function waitForDom(selector, container) {
-  let dom;
-  for (let i = 0; i < maxRetries; i++) {
-    dom = (container || document).querySelector(selector);
-    if (dom) return dom;
-    await delay(200);
-  }
-  throw new ReferenceError(
-    `[Label Bookmarks] Dom element ${selector} not loaded in given time`,
-  );
+function artworkId(card) {
+  return card.querySelector('a[href^="/artworks/"]')?.pathname.match(/^\/artworks\/(\d+)$/)?.[1];
 }
 
-async function injectElements() {
-  if (DEBUG) console.log("[Label Bookmarks] Start Injecting");
-  const textColor = theme ? "text-lp-dark" : "text-lp-light";
-  const pageBody = document.querySelector(PAGE_BODY);
-  const root = document.querySelector("nav");
-  if (!root) console.log("[Label Bookmarks] Navbar Not Found");
-  root.classList.add("d-flex");
-  const buttonContainer = document.createElement("span");
-  buttonContainer.className = "flex-grow-1 justify-content-end d-flex";
-  buttonContainer.id = "label_bookmarks_buttons";
-  const gClass = generator ? "" : "d-none";
-  const fClass = feature ? "" : "d-none";
-  buttonContainer.innerHTML = `
-        <button class="label-button ${textColor} ${fClass}" data-bs-toggle="modal" data-bs-target="#feature_modal" id="feature_modal_button"/>
-        <button class="label-button ${textColor} ${gClass}" data-bs-toggle="modal" data-bs-target="#generator_modal" id="generator_modal_button"/>
-        <button class="label-button ${textColor}" data-bs-toggle="modal" data-bs-target="#search_modal" id="search_modal_button"/>
-        <button class="label-button ${textColor}" data-bs-toggle="modal" data-bs-target="#label_modal" id="label_modal_button"/>
-      `;
+async function pageWorks() {
+  const { tag, restrict, page } = updateWorkInfo();
+  const href = location.href;
+  const data = await fetchBookmarks(uid, tag, (page - 1) * 48, restrict ? "hide" : "show");
+  if (location.href !== href) return new Map();
+  return new Map(data.works.map(work => [String(work.id), {
+    ...work,
+    associatedTags: data.bookmarkTags[work.bookmarkData.id] || [],
+  }]));
+}
 
-  const clearTagsThemeClass = theme ? "OPGIe" : "bDwYXF";
-  const clearTagsText = lang.includes("zh") ? "清除标签" : "Clear Tags";
-  const clearTagsButton = document.createElement("div");
-  clearTagsButton.id = "clear_tags_button";
-  clearTagsButton.className = "sc-15a17794-0 iTJRIU sc-231887f1-7 gzddfG";
-  clearTagsButton.setAttribute("aria-disabled", "true");
-  clearTagsButton.setAttribute("role", "button");
-  clearTagsButton.innerHTML = `<div aria-disabled="true" class="sc-74250f2c-0 ${clearTagsThemeClass}">
-            <div class="sc-4a5gah-1 kHyYuA">
-              ${clearTagsText}
-            </div>
-          </div>`;
-  clearTagsButton.addEventListener("click", handleClearBookmarkTags);
+function injectElements() {
+  const bar = document.createElement("span");
+  bar.id = "label_bookmarks_buttons";
+  bar.dataset.pbp = version;
+  bar.title = "Pixiv Bookmark Plus " + version;
+  bar.className = "flex-grow-1 justify-content-end d-flex";
+  const buttons = ["feature", "generator", "search", "label"];
+  if (getValue("tagSelectionDialog", "false") === "true") buttons.unshift("all_tags");
+  for (const name of buttons) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = name + "_modal_button";
+    button.className = "label-button " + (theme ? "text-lp-dark" : "text-lp-light");
+    button.dataset.bsToggle = "modal";
+    button.dataset.bsTarget = "#" + name + "_modal";
+    if (name === "all_tags") button.textContent = lang.includes("zh") ? "收藏标签" : "Tags";
+    button.hidden = (name === "feature" && !feature) || (name === "generator" && !generator);
+    bar.appendChild(button);
+  }
+  return bar;
+}
 
-  const removeTagButton = document.createElement("div");
-  removeTagButton.id = "remove_tag_button";
-  removeTagButton.style.display = "none";
-  removeTagButton.style.marginRight = "16px";
-  removeTagButton.style.marginBottom = "12px";
-  removeTagButton.style.color = "rgba(0, 0, 0, 0.64)";
-  removeTagButton.style.cursor = "pointer";
-  removeTagButton.innerHTML = `
-    <div class="${theme ? "" : "icon-invert"}" style="margin-right: 4px">
-      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-trash" viewBox="0 0 16 16">
-        <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
-        <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
-      </svg>
-    </div>
-    <div class="fw-bold ${textColor}" id="remove_tag_prompt"></div>
-  `;
-  removeTagButton.addEventListener("click", handleDeleteTag);
+function editControls(bar, page) {
+  const editing = document.querySelector(EDIT_CHECKBOX);
+  let clear = bar.querySelector("#clear_tags_button");
+  let remove = bar.querySelector("#remove_tag_button");
+  if (!editing) {
+    clear?.remove();
+    remove?.remove();
+    return;
+  }
+  if (!clear) {
+    clear = document.createElement("button");
+    clear.type = "button";
+    clear.id = "clear_tags_button";
+    clear.className = "btn btn-outline-danger";
+    clear.textContent = lang.includes("zh") ? "清除标签" : "Clear Tags";
+    clear.onclick = runAction(handleClearBookmarkTags);
+    bar.appendChild(clear);
+  }
+  clear.disabled = !document.querySelector(EDIT_CHECKBOX + ":checked");
+  if (!page.tag || page.tag === "未分類") {
+    remove?.remove();
+    return;
+  }
+  if (!remove) {
+    remove = document.createElement("button");
+    remove.type = "button";
+    remove.id = "remove_tag_button";
+    remove.className = "btn btn-outline-danger";
+    remove.onclick = runAction(handleDeleteTag);
+    bar.appendChild(remove);
+  }
+  const label = (lang.includes("zh") ? "删除标签 " : "Delete Tag ") + page.tag;
+  if (remove.textContent !== label) remove.textContent = label;
+}
 
-  async function injection(_, injectionObserver) {
-    if (_) console.log(_);
-    if (pageInfo["userId"] !== uid) {
-      if (DEBUG)
-        console.log(
-          "[Label Bookmarks] Aborted Injection due to mismatch homepage",
-        );
-      return true;
+function runAction(handler) {
+  return async evt => {
+    evt.preventDefault();
+    if (activeAction) return;
+    activeAction = true;
+    try {
+      updateWorkInfo();
+      delete window.runFlag;
+      await handler(evt);
+    } catch (err) {
+      window.runFlag = false;
+      const message = "操作已中止，请核对已处理的收藏。\n" + err.message;
+      const prompt = document.querySelector(".modal.show #feature_prompt, .modal.show #generator_save_tag_prompt, .modal.show #search_prompt");
+      if (prompt) prompt.innerText = message;
+      if (handler === handleGenerate) generatorBookmarks = [];
+      if (handler === handleSearch) prevSearch = undefined;
+      document.querySelector("#spinner").style.display = "none";
+      unsafeWindow_.bootstrap.Modal.getInstance(document.querySelector("#progress_modal"))?.hide();
+      alert(message);
+    } finally {
+      activeAction = false;
     }
-    if (injectionObserver) injectionObserver.disconnect();
+  };
+}
 
-    console.log("[Label Bookmarks] Try Injecting");
-
-    const workInfo = await updateWorkInfo(true);
-    if (!workInfo["works"]) {
-      if (injectionObserver)
-        injectionObserver.observe(pageBody, { childList: true });
-      return console.log(
-        "[Label Bookmarks] Abort Injection due to no works detected yet",
-      );
-    }
-    if (DEBUG) {
-      console.log("[Label Bookmarks] User Tags", userTags, userTagDict);
-      console.log("[Label Bookmarks] Dict:", synonymDict);
-    }
-
-    root.appendChild(buttonContainer);
-    setElementProperties();
-    setSynonymEventListener();
-    setAdvancedSearch();
-
-    // show user-labeled tags
-    const ul = await waitForDom(WORK_CONTAINER);
-    async function updateAssociatedTagsCallback() {
-      const workInfo = await updateWorkInfo(true);
-      if (DEBUG) console.log("[Label Bookmarks] Page", workInfo.page, workInfo);
-      // TODO
-      [...ul.querySelectorAll("li")].forEach((li, i) => {
-        const pa = li.firstElementChild.firstElementChild;
-        if (showWorkTags) {
-          const tagsString = workInfo["works"][i].associatedTags
-            .map((i) => "#" + i)
-            .join(" ");
-          const tagDiv = document.createElement("div");
-          tagDiv.className = "my-1";
-          tagDiv.style.cssText =
-            "font-size: 10px; color: rgb(61, 118, 153); pointer-events: none";
-          tagDiv.innerHTML = tagsString;
-          pa.insertBefore(tagDiv, pa.children[1]);
-        }
-        if (workInfo["works"][i]["userName"] === "-----") {
-          const pidDiv = document.createElement("div");
-          pidDiv.className = "my-1";
-          pidDiv.style.cssText =
-            "font-size: 10px; color: rgb(61, 118, 153); pointer-events: none";
-          pidDiv.innerHTML = `PID: ${workInfo["works"][i].id}`;
-          pa.insertBefore(pidDiv, pa.children[1]);
-        }
-      });
-    }
-    await updateAssociatedTagsCallback();
-    new MutationObserver(updateAssociatedTagsCallback).observe(ul, {
-      childList: true,
+let activeAction = false;
+function watchBookmarks() {
+  let bar, loading, previousUrl, works, scheduled;
+  function loadInterface() {
+    const button = document.createElement("button");
+    button.id = "pbp_retry";
+    button.type = "button";
+    button.style.cssText = "margin-left:auto;color:inherit;background:none;border:none";
+    button.textContent = "正在加载收藏夹助手…";
+    button.disabled = true;
+    bar = button;
+    loading = loadResources().then(fetchUserTags).then(tags => {
+      userTags = tags;
+      createModalElements();
+      const controls = injectElements();
+      setElementProperties(controls);
+      setSynonymEventListener();
+      setAdvancedSearch();
+      button.remove();
+      bar = controls;
+      sync();
+    }).catch(err => {
+      document.querySelectorAll("[data-pbp].modal").forEach(el => el.remove());
+      button.disabled = false;
+      button.textContent = "重新加载收藏夹助手";
+      button.title = err.message;
+      button.onclick = () => {
+        button.remove();
+        loading = null;
+        sync();
+      };
+      console.warn("[Pixiv Bookmark Plus]", err.message);
     });
+  }
 
-    const editButtonContainer = await waitForDom(EDIT_BUTTON_CONTAINER);
-    if (editButtonContainer) {
-      editButtonContainer.style.justifyContent = "initial";
-      editButtonContainer.firstElementChild.style.marginRight = "auto";
-      editButtonContainer.insertBefore(
-        removeTagButton,
-        editButtonContainer.lastChild,
-      );
-      let removeBookmarkContainerObserver;
-      const editButtonObserver = new MutationObserver(
-        async (MutationRecord) => {
-          const { tag } = await updateWorkInfo();
-          if (!MutationRecord[0].addedNodes.length) {
-            // open edit mode
-            const removeBookmarkContainer = document.querySelector(
-              REMOVE_BOOKMARK_CONTAINER,
-            );
-            removeBookmarkContainer.appendChild(clearTagsButton);
-            removeBookmarkContainerObserver = new MutationObserver(() => {
-              const value =
-                removeBookmarkContainer.children[2].getAttribute(
-                  "aria-disabled",
-                );
-              clearTagsButton.setAttribute("aria-disabled", value);
-              clearTagsButton.children[0].setAttribute("aria-disabled", value);
-            });
-            removeBookmarkContainerObserver.observe(
-              removeBookmarkContainer.children[2],
-              { attributes: true },
-            );
-            if (tag && tag !== "未分類") {
-              document.querySelector("#remove_tag_prompt").innerText =
-                lang.includes("zh") ? "删除标签 " + tag : "Delete Tag " + tag;
-              removeTagButton.style.display = "flex";
-            }
-          } else {
-            // exit edit mode
-            removeTagButton.style.display = "none";
-            if (removeBookmarkContainerObserver)
-              removeBookmarkContainerObserver.disconnect();
-            clearTagsButton.setAttribute("aria-disabled", "true");
-            clearTagsButton.children[0].setAttribute("aria-disabled", "true");
-          }
-        },
-      );
-      editButtonObserver.observe(editButtonContainer, {
-        childList: true,
+  function sync() {
+    scheduled = false;
+    const page = bookmarkPage();
+    if (!page && !bar && !loading) return;
+    if (previousUrl !== location.href) {
+      previousUrl = location.href;
+      works = null;
+      prevSearch = prevTag = undefined;
+      generatorBookmarks = [];
+      for (const selector of ["#search_results", "#generator_results"]) {
+        document.querySelector("[data-pbp] " + selector)?.replaceChildren();
+      }
+      if (activeAction) window.runFlag = false;
+      bar?.remove();
+      document.querySelectorAll("[data-pbp-tags]").forEach(el => el.remove());
+      document.querySelectorAll("[data-pbp].modal.show").forEach(el => {
+        unsafeWindow_.bootstrap.Modal.getInstance(el)?.hide();
       });
     }
-
-    let lastTag = workInfo.tag;
-    const tagsContainer = await waitForDom(ALL_TAGS_CONTAINER);
-    new MutationObserver(async () => {
-      const workInfo = await updateWorkInfo();
-      if (lastTag !== workInfo.tag) {
-        lastTag = workInfo.tag;
-        const removeTagButton = document.querySelector("#remove_tag_button");
-        if (!workInfo.tag || workInfo.tag === "未分類") {
-          if (removeTagButton && removeTagButton.style.display === "flex") {
-            removeTagButton.style.display = "none";
+    if (!page || (uid && uid !== page.userId)) {
+      bar?.remove();
+      return;
+    }
+    const root = profileNavigation(page.userId);
+    if (!root) {
+      bar?.remove();
+      return;
+    }
+    if (!uid) {
+      initializeVariables(page);
+      fetchTokenPolyfill().then(value => { token = value; }).catch(() => {
+        console.warn("[Pixiv Bookmark Plus] 暂时无法修改收藏。");
+      });
+    }
+    if (!loading) loadInterface();
+    if (bar.parentNode !== root) root.appendChild(bar);
+    if (bar.id === "pbp_retry") return;
+    editControls(bar, page);
+    if (showWorkTags && document.querySelector(WORK_CARD)) {
+      if (!works) {
+        const pending = pageWorks();
+        works = pending;
+        pending.then(data => {
+          if (works === pending) {
+            works = data;
+            schedule();
           }
-        } else {
-          if (
-            workInfo["editMode"] &&
-            removeTagButton &&
-            removeTagButton.style.display === "none"
-          ) {
-            removeTagButton.style.display = "flex";
-          }
-          const removeTagButtonPrompt =
-            document.querySelector("#remove_tag_prompt");
-          if (removeTagButtonPrompt)
-            removeTagButtonPrompt.innerText = lang.includes("zh")
-              ? "删除标签 " + workInfo.tag
-              : "Delete Tag " + workInfo.tag;
+        }).catch(err => console.warn("[Pixiv Bookmark Plus]", err.message));
+      }
+      if (works instanceof Map) {
+        for (const link of document.querySelectorAll(WORK_CARD)) {
+          const card = link.closest("li");
+          const work = works.get(artworkId(card));
+          if (!work || card.querySelector("[data-pbp-tags]")) continue;
+          const tags = document.createElement("div");
+          tags.dataset.pbpTags = "";
+          tags.textContent = work.associatedTags.map(tag => "#" + tag).join(" ");
+          if (work.userName === "-----") tags.textContent += " PID: " + work.id;
+          if (tags.textContent) card.appendChild(tags);
         }
       }
-      if (DEBUG)
-        console.log(
-          "[Label Bookmarks] Current Tag",
-          workInfo.tag || "Uncategorized",
-        );
-    }).observe(tagsContainer, {
-      subtree: true,
-      childList: true,
-    });
-
-    const toUncategorized = document.querySelector(WORK_NUM);
-    if (toUncategorized) {
-      toUncategorized.style.cursor = "pointer";
-      toUncategorized.onclick = () =>
-        (window.location.href = `https://www.pixiv.net/users/${uid}/bookmarks/artworks/未分類`);
     }
-
-    const tagSelectionDialog =
-      getValue("tagSelectionDialog", "false") === "true";
-    if (tagSelectionDialog) {
-      // sort tags in popup
-      new MutationObserver((MutationRecord) => {
-        if (MutationRecord[0].addedNodes[0]) {
-          const root = MutationRecord[0].addedNodes[0];
-          const ul = root.querySelector("ul");
-          if (ul) {
-            [...ul.children]
-              .sort((a, b) => {
-                let iA = userTags.indexOf(a.textContent.slice(1));
-                let iB = userTags.indexOf(b.textContent.slice(1));
-                if (a.querySelector(ADD_TAGS_MODAL_ENTRY)) iA = -1;
-                if (b.querySelector(ADD_TAGS_MODAL_ENTRY)) iB = -1;
-                return iA - iB;
-              })
-              .forEach((node) => ul.appendChild(node));
-          }
-        }
-      }).observe(document.body, {
-        childList: true,
-        subtree: false,
-        attributes: false,
-      });
-
-      // all tags selection control
-      const prevAllTagsButton = await waitForDom(ALL_TAGS_BUTTON);
-      prevAllTagsButton.style.display = "none";
-      addStyle(".ggMyQW { z-index: -1; }");
-      const allTagsButton = document.createElement("div");
-      allTagsButton.setAttribute("data-bs-toggle", "modal");
-      allTagsButton.setAttribute("data-bs-target", "#all_tags_modal");
-      allTagsButton.classList.add(ALL_TAGS_BUTTON.slice(1));
-      allTagsButton.role = "button";
-      allTagsButton.innerHTML = `
-    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" class="bi bi-asterisk" viewBox="0 0 16 16">
-      <path d="M8 0a1 1 0 0 1 1 1v5.268l4.562-2.634a1 1 0 1 1 1 1.732L10 8l4.562 2.634a1 1 0 1 1-1 1.732L9 9.732V15a1 1 0 1 1-2 0V9.732l-4.562 2.634a1 1 0 1 1-1-1.732L6 8 1.438 5.366a1 1 0 0 1 1-1.732L7 6.268V1a1 1 0 0 1 1-1z"/>
-    </svg>`;
-      const allTagsContainer = await waitForDom(ALL_TAGS_CONTAINER);
-      allTagsContainer.appendChild(allTagsButton);
-      allTagsButton.addEventListener("click", () => {
-        document.querySelector(ALL_TAGS_BUTTON)?.click();
-        const modal = document.querySelector("#all_tags_modal");
-        modal.addEventListener("shown.bs.modal", () => modal.focus());
-        modal.addEventListener("hidden.bs.modal", () => {
-          document
-            .querySelector(ALL_TAGS_MODAL)
-            ?.querySelector("button")
-            .click();
-        });
-      });
-    }
-
-    console.log("[Label Bookmarks] Injected");
-
-    window.addEventListener(
-      "popstate",
-      () => {
-        if (window.location.href.match(/\/users\/\d+\/bookmarks\/artworks/))
-          delay(1000)
-            .then(() => waitForDom(ALL_TAGS_CONTAINER))
-            .then(createModalElements)
-            .then(injectElements);
-      },
-      { once: true },
-    );
-
-    return true;
   }
-
-  if (!(await injection())) {
-    console.log("[Label Bookmarks] Injecting Failed on the first try");
-    const pageObserver = new MutationObserver(injection);
-    pageObserver.observe(pageBody, { childList: true });
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(sync, 30);
   }
+  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+  window.addEventListener("popstate", schedule);
+  document.addEventListener("change", schedule);
+  sync();
 }
 
 let timeout = null,
@@ -3458,12 +3078,12 @@ async function updateSuggestion(
   }, 500);
 }
 
-function setElementProperties() {
+function setElementProperties(bar) {
   // label buttons
-  const labelButton = document.querySelector("#label_modal_button");
-  const searchButton = document.querySelector("#search_modal_button");
-  const generatorButton = document.querySelector("#generator_modal_button");
-  const featureButton = document.querySelector("#feature_modal_button");
+  const labelButton = bar.querySelector("#label_modal_button");
+  const searchButton = bar.querySelector("#search_modal_button");
+  const generatorButton = bar.querySelector("#generator_modal_button");
+  const featureButton = bar.querySelector("#feature_modal_button");
   if (lang.includes("zh")) {
     labelButton.innerText = "添加标签";
     searchButton.innerText = "搜索图片";
@@ -3476,7 +3096,8 @@ function setElementProperties() {
     featureButton.innerText = "Function";
   }
   addStyle(
-    `.label-button {
+    `#label_bookmarks_buttons { margin-left: auto; align-self: stretch; }
+       #label_bookmarks_buttons .label-button {
          padding: 0 24px;
          background: transparent;
          font-size: 16px;
@@ -3489,7 +3110,7 @@ function setElementProperties() {
          background: transparent;
          transition: color 0.4s ease 0s, border 0.4s ease 0s;
        }
-       .label-button:hover {
+       #label_bookmarks_buttons .label-button:hover {
          border-top: 4px solid rgb(0, 150, 250);
        }`,
   );
@@ -3517,7 +3138,7 @@ function setElementProperties() {
 
   // label bookmark form
   const labelForm = document.querySelector("#label_form");
-  labelForm.onsubmit = handleLabel;
+  labelForm.onsubmit = runAction(handleLabel);
   const footerLabel = document.querySelector("#footer_label_button");
   const startLabel = document.querySelector("#start_label_button");
   footerLabel.onclick = () => startLabel.click();
@@ -3566,14 +3187,14 @@ function setElementProperties() {
 
   // search bookmark form
   const searchForm = document.querySelector("#search_form");
-  searchForm.onsubmit = handleSearch;
+  searchForm.onsubmit = runAction(handleSearch);
   const searchMore = document.querySelector("#search_more");
   const footerSearch = document.querySelector("#footer_search_button");
   footerSearch.onclick = () => searchMore.click();
 
   // generator form
   const generatorForm = document.querySelector("#generator_form");
-  generatorForm.onsubmit = handleGenerate;
+  generatorForm.onsubmit = runAction(handleGenerate);
 
   document
     .querySelector("#stop_remove_tag_button")
@@ -3641,9 +3262,13 @@ function setSynonymEventListener() {
       reader.onload = (evt) => {
         try {
           let json = {};
-          eval("json = " + evt.target.result.toString());
-          if (Array.isArray(json)) synonymDict = json[0];
-          else synonymDict = json;
+          json = JSON.parse(evt.target.result);
+          const dict = Array.isArray(json) ? json[0] : json;
+          if (!dict || typeof dict !== "object" || Array.isArray(dict) ||
+              !Object.keys(dict).length || !Object.values(dict).every(aliases =>
+                Array.isArray(aliases) && aliases.every(tag => typeof tag === "string")))
+            throw new Error("词典应包含目标标签及其别名列表。");
+          synonymDict = dict;
           setValue("synonymDict", synonymDict);
           updatePreview(synonymDict);
         } catch (err) {
@@ -3963,10 +3588,6 @@ function registerMenu() {
 
 (function () {
   "use strict";
-  loadResources();
   registerMenu();
-  waitForDom("nav")
-    .then(initializeVariables)
-    .then(createModalElements)
-    .then(injectElements);
+  watchBookmarks();
 })();
